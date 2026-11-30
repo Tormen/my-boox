@@ -4356,6 +4356,17 @@ def main(argv: Sequence[str]) -> int:
         sys.stderr.write(f"my-boox: unknown command: {cmd} (expected send, ls, or del)\n")
         return 201
 
+    # Usage errors first: a wrong flag is wrong on any machine, with or
+    # without a config, and must not be reported as "no config found".
+    if force and cmd != "send":
+        sys.stderr.write(f"my-boox: --force only applies to 'send' (got '{cmd}')\n")
+        return 201
+
+    if cached and cmd not in ("ls", "list"):
+        sys.stderr.write(
+            f"my-boox: --cached only applies to 'ls' (got '{cmd}')\n")
+        return 201
+
     if config_override:
         config_path = os.path.expanduser(config_override)
         if not os.path.isfile(config_path):
@@ -4378,15 +4389,6 @@ def main(argv: Sequence[str]) -> int:
     _api_retry_delays_repeat = _config_delays(config, "api_retry_delays_repeat_seconds",
                                               DEFAULT_RETRY_DELAYS_REPEAT)
     _api_timeout = _config_float(config, "api_timeout_seconds", DEFAULT_TIMEOUT)
-
-    if force and cmd != "send":
-        sys.stderr.write(f"my-boox: --force only applies to 'send' (got '{cmd}')\n")
-        return 201
-
-    if cached and cmd not in ("ls", "list"):
-        sys.stderr.write(
-            f"my-boox: --cached only applies to 'ls' (got '{cmd}')\n")
-        return 201
 
     # Last gate before anything touches the network. A cached listing makes
     # no request, so it must not require the network libraries.
