@@ -49,12 +49,12 @@ Usage:
 Config search order (first match wins): $MY_BOOX_CONFIG -> the site's
 CONFIG_SEARCH_DIR (from /LINKS/default/site.conf, when there; my-boox.conf,
 then the bare my-boox) -> ~/.my-boox.conf -> /etc/ -> /usr/local/etc/,
-filename my-boox.conf (dot-prefixed in home only). The file is
-written 0600 because it stores the account token. Config format:
+filename my-boox.conf (dot-prefixed in home only). my-boox only reads it:
+the account token and the local cache are its state, kept 0600 in
+<DATA_BASE_DIR>/<user>/my-boox/ (token, cache.json). Config format:
 
   [default]
   email =
-  token =
   cloud = eur.boox.com
 
 err codes:
@@ -205,6 +205,7 @@ import json
 import re
 import calendar
 import locale
+import pwd
 import subprocess
 import time
 import uuid
@@ -241,7 +242,6 @@ def _require_deps() -> None:
 
 CONFIG_TEMPLATE = """[default]
 email =
-token =
 cloud = eur.boox.com
 api_pacing_seconds = 1.5
 api_retry_attempts = 5
@@ -251,30 +251,6 @@ api_timeout_seconds = 30.0
 on_duplicate_name = replace
 force_send = false
 send_skip_optional_calls = false
-cache_path =
-
-# cache_path: where the local /neocloud/ mirror is kept. Leave blank to
-# use the default, <config path with its extension replaced>.cache.json.
-# Set an
-# absolute path to put it somewhere else (e.g. to share one cache across
-# multiple config files, or keep it off a synced/backed-up directory).
-#
-# The cache file itself is JSON shaped like:
-#   {
-#     "last_seq": "<opaque _changes cursor, don't edit>",
-#     "docs": {
-#       "<32-char hex neocloud document id>": {
-#         "name": "<original filename>",
-#         "size": <bytes, integer>,
-#         "rev": "<current CouchDB-style revision, e.g. '1-abcdef...'>",
-#         "createdAt": <ms epoch, may be null>,
-#         "updatedAt": <ms epoch, may be null>
-#       },
-#       ...
-#     }
-#   }
-# Delete the file (or just the "docs" object, keeping "last_seq": "0") to
-# force a full resync from scratch on the next 'ls'.
 """
 
 # Defaults for the config keys above -- also used as load_config()'s
@@ -564,10 +540,10 @@ class BooxSessionExpired(BooxAPIError):
 
 @dataclass(frozen=True)
 class Site:
-    """The site's config search and offer, from SITE_CONF; without that file
-    the neutral values: no search directory, nothing offered there. (my-boox
-    keeps no state under the site's base directories: its cache sits beside
-    its config, see cache_path_for.)"""
+    """The site's state base and config search and offer, from SITE_CONF;
+    without that file the neutral values: state under /var/db, no search
+    directory, nothing offered there."""
+    data_base_dir: str = "/var/db"
     config_search_dir: str = ""
     config_offer_dir: str = ""
     config_offer_note: str = ""
@@ -602,7 +578,8 @@ def read_site() -> Site:
                 f"-- the site file is parsed, never run: {s[:60]}", 207)
         raw = m.group(2)
         values[m.group(1)] = raw[1:-1] if raw[:1] in ("\"", "'") else raw
-    return Site(config_search_dir=values.get("CONFIG_SEARCH_DIR", ""),
+    return Site(data_base_dir=values.get("DATA_BASE_DIR") or Site.data_base_dir,
+                config_search_dir=values.get("CONFIG_SEARCH_DIR", ""),
                 config_offer_dir=values.get("CONFIG_OFFER_DIR", ""),
                 config_offer_note=values.get("CONFIG_OFFER_NOTE", ""))
 
@@ -642,7 +619,7 @@ def config_offer(site: Site) -> List[Tuple[str, str]]:
 def no_config_offer(site: Site) -> str:
     """The 206 message: each offered place as a paste-ready line, the
     site's note beside its own. --create-config PATH, not a redirect: it
-    writes the file 0600, and the file will hold the account token."""
+    refuses to overwrite a config that is already there."""
     lines = "".join(f"    > my-boox --create-config {p}" + (f"   ({note})" if note else "") + "\n"
                     for p, note in config_offer(site))
     return (f"my-boox: no config found (and ${CONFIG_ENV_VAR} is unset) -- "
@@ -685,7 +662,6 @@ def load_config(path: str) -> configparser.ConfigParser:
     if "default" not in config:
         config["default"] = {}
     config["default"].setdefault("email", "")
-    config["default"].setdefault("token", "")
     config["default"].setdefault("cloud", DEFAULT_CLOUD)
     config["default"].setdefault("api_pacing_seconds", str(DEFAULT_PACING))
     config["default"].setdefault("api_retry_attempts", str(DEFAULT_RETRY_ATTEMPTS))
@@ -697,19 +673,19 @@ def load_config(path: str) -> configparser.ConfigParser:
     # _config_on_duplicate has to be able to see that the key is genuinely
     # absent, or the legacy duplicate_check_on_send could never be honoured.
     config["default"].setdefault("send_skip_optional_calls", "false")
-    config["default"].setdefault("cache_path", "")
     return config
 
 
 def _write_file_atomic(path: str, text: str, mode: int = 0o600) -> None:
     """Write via a temp file in the same directory, then rename over the
-    target. Both files this tool owns are rewritten while it is mid-flight
-    (the config every time a token is refreshed, the cache after every
-    delete), and a plain truncate-then-write leaves a zero-length or
-    half-written file behind if the run is interrupted there. The rename
-    is atomic, so a reader sees either the old file or the new one."""
+    target. Both state files are rewritten while the tool is mid-flight
+    (the token every time it is refreshed, the cache after every delete),
+    and a plain truncate-then-write leaves a zero-length or half-written
+    file behind if the run is interrupted there. The rename is atomic, so a
+    reader sees either the old file or the new one. A missing directory is
+    made 0700: the state directory holds the account token."""
     parent = os.path.dirname(path) or "."
-    os.makedirs(parent, exist_ok=True)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=parent,
                                prefix="." + os.path.basename(path) + ".",
                                suffix=".tmp")
@@ -724,46 +700,52 @@ def _write_file_atomic(path: str, text: str, mode: int = 0o600) -> None:
         raise
 
 
-def save_config(path: str, config: configparser.ConfigParser) -> None:
-    # 0600: this file holds the account token, which is a full credential
-    # for the BOOX account -- anything that can read it can send to and
-    # delete from the device.
-    buf = io.StringIO()
-    config.write(buf)
-    _write_file_atomic(path, buf.getvalue(), mode=0o600)
+# ---------------------------------------------------------------------------
+# State: the account token and the local cache, the two files my-boox
+# writes. Never beside the config: the config may sit where the user cannot
+# write (the site's offer directory is root's) or where others can read.
+# ---------------------------------------------------------------------------
+
+def state_dir(site: Site) -> str:
+    """<DATA_BASE_DIR>/<user>/my-boox: the user is the one my-boox runs as,
+    so sudo or another account never shares a token."""
+    return os.path.join(site.data_base_dir, pwd.getpwuid(os.getuid()).pw_name, "my-boox")
+
+
+def token_file(state: str) -> str:
+    return os.path.join(state, "token")
+
+
+def cache_file(state: str) -> str:
+    return os.path.join(state, "cache.json")
+
+
+def load_token(state: str) -> Optional[str]:
+    """The stored account token, or None before the first authentication."""
+    try:
+        with open(token_file(state), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def save_token(state: str, token: str) -> None:
+    # 0600: the token is a full credential for the BOOX account -- anything
+    # that can read it can send to and delete from the device.
+    _write_file_atomic(token_file(state), token + "\n", mode=0o600)
 
 
 # ---------------------------------------------------------------------------
 # Local cache of /neocloud/ contents -- the sole source of truth for `ls`
-# and `del`. Keyed by the real neocloud document id.
+# and `del`. Keyed by the real neocloud document id. JSON shaped like:
+#   {"last_seq": "<opaque _changes cursor>",
+#    "refreshed_at": <epoch seconds of the last real 'ls'>,
+#    "session": {...},                      (see store_session_in_cache)
+#    "docs": {"<32-char hex document id>": {"name": ..., "size": <bytes>,
+#             "rev": "1-abc...", "createdAt": <ms epoch|null>,
+#             "updatedAt": <ms epoch|null>, "md5": <hash recorded at send>}}}
+# Deleting the file forces a full resync on the next 'ls'.
 # ---------------------------------------------------------------------------
-
-def cache_path_for(config_path: str) -> str:
-    """'~/.my-boox.conf' -> '~/.my-boox.cache.json'. The config's extension
-    is replaced rather than appended to, so the pair reads as two files
-    belonging to one tool instead of one long chain of suffixes."""
-    base, _ext = os.path.splitext(config_path)
-    return base + ".cache.json"
-
-
-_LEGACY_CACHE_SUFFIX = ".neocloud-cache.json"
-
-
-def resolve_cache_path(config: configparser.ConfigParser, config_path: str) -> str:
-    override = config["default"].get("cache_path", "").strip()
-    if override:
-        return override
-
-    cache_path = cache_path_for(config_path)
-    # One-time migration off the older, longer name. Losing the cache is
-    # only a slow re-sync rather than a real problem, but there is no
-    # reason to make the user pay for it.
-    legacy = config_path + _LEGACY_CACHE_SUFFIX
-    if os.path.isfile(legacy) and not os.path.exists(cache_path):
-        with contextlib.suppress(OSError):
-            os.replace(legacy, cache_path)
-    return cache_path
-
 
 def _cached_session(cache: Cache, cloud: str, token: Optional[str]) -> Optional[Tuple[str, str]]:
     """Return a (uid, session_id) pair persisted by a previous run, or
@@ -1670,13 +1652,14 @@ def write_docs_batch(cloud: str, session_id: str, items: Sequence[Dict[str, Any]
 # ---------------------------------------------------------------------------
 
 def with_reauth(action: Callable[[Optional[str]], Any],
-                config: configparser.ConfigParser, config_path: str,
+                config: configparser.ConfigParser, state: str,
                 debug: bool = False) -> Any:
     """Run action(token) with the stored token. On BooxAuthError, request a
-    fresh verification code, prompt for it, obtain a new token, save it, and
-    retry once. Raises SystemExit on any unrecoverable failure."""
+    fresh verification code, prompt for it, obtain a new token, save it in
+    the state directory, and retry once. Raises SystemExit on any
+    unrecoverable failure."""
 
-    token = config["default"].get("token") or None
+    token = load_token(state)
 
     try:
         return action(token)
@@ -1721,8 +1704,7 @@ def with_reauth(action: Callable[[Optional[str]], Any],
         except (BooxAuthError, BooxAPIError) as e2:
             die(f"my-boox: obtaining token failed: {e2}", 205)
 
-        config["default"]["token"] = new_token
-        save_config(config_path, config)
+        save_token(state, new_token)
 
         try:
             return action(new_token)
@@ -1734,11 +1716,11 @@ def with_reauth(action: Callable[[Optional[str]], Any],
 # Command handlers
 # ---------------------------------------------------------------------------
 
-def cmd_send(config: configparser.ConfigParser, config_path: str,
+def cmd_send(config: configparser.ConfigParser, state: str,
              filenames: Sequence[str], debug: bool = False,
              force: bool = False) -> None:
     cloud = config["default"].get("cloud") or DEFAULT_CLOUD
-    cache_path = resolve_cache_path(config, config_path)
+    cache_path = cache_file(state)
     missing = []   # never existed locally -- exit 202
     failed = []    # tried and failed -- exit 204
     uploaded = []  # in OSS, awaiting the batched /neocloud/ write
@@ -1766,7 +1748,7 @@ def cmd_send(config: configparser.ConfigParser, config_path: str,
             return refresh_cache(cloud, token, cache_path, debug=debug)
 
         try:
-            docs = with_reauth(fetch_existing, config, config_path, debug=debug) or {}
+            docs = with_reauth(fetch_existing, config, state, debug=debug) or {}
         except (BooxAPIError, BooxAuthError) as e:
             sys.stderr.write(
                 f"my-boox: could not list what is already there, so nothing "
@@ -1798,7 +1780,7 @@ def cmd_send(config: configparser.ConfigParser, config_path: str,
                                  debug=debug)
 
         try:
-            with_reauth(preamble, config, config_path, debug=debug)
+            with_reauth(preamble, config, state, debug=debug)
         except (BooxAPIError, BooxAuthError) as e:
             sys.stderr.write(f"my-boox: preflight call failed, continuing: {e}\n")
 
@@ -1848,7 +1830,7 @@ def cmd_send(config: configparser.ConfigParser, config_path: str,
             return upload_one(cloud, token, filename, debug=debug)
 
         try:
-            item = with_reauth(upload_action, config, config_path, debug=debug)
+            item = with_reauth(upload_action, config, state, debug=debug)
         except (BooxAPIError, BooxAuthError) as e:
             sys.stderr.write(f"my-boox: failed to upload {basename}: {e}\n")
             failed.append(raw_filename)
@@ -1885,7 +1867,7 @@ def cmd_send(config: configparser.ConfigParser, config_path: str,
             write_docs_batch(cloud, session_id, uploaded, debug=debug)
 
         try:
-            with_reauth(write_batch, config, config_path, debug=debug)
+            with_reauth(write_batch, config, state, debug=debug)
         except (BooxAPIError, BooxAuthError) as e:
             sys.stderr.write(f"my-boox: {e}\n")
             die(
@@ -1901,7 +1883,7 @@ def cmd_send(config: configparser.ConfigParser, config_path: str,
             return finalize_send(cloud, token, item, debug=debug)
 
         try:
-            result = with_reauth(finalize_action, config, config_path, debug=debug)
+            result = with_reauth(finalize_action, config, state, debug=debug)
         except (BooxAPIError, BooxAuthError) as e:
             sys.stderr.write(f"my-boox: failed to send {basename}: {e}\n")
             failed.append(raw_filename)
@@ -1953,7 +1935,7 @@ def cmd_send(config: configparser.ConfigParser, config_path: str,
             return do_delete_batch(cloud, token, stale, known_revs, debug=debug)
 
         try:
-            removed, _absent = with_reauth(drop_old, config, config_path, debug=debug)
+            removed, _absent = with_reauth(drop_old, config, state, debug=debug)
         except (BooxAPIError, BooxAuthError) as e:
             # The new copies are already there; failing here leaves a
             # duplicate behind, which is untidy but not lossy.
@@ -2061,7 +2043,7 @@ def _describe_age(seconds: Optional[int]) -> str:
     return f"{seconds // 86400}d old"
 
 
-def cmd_ls(config: configparser.ConfigParser, config_path: str,
+def cmd_ls(config: configparser.ConfigParser, state: str,
            debug: bool = False, cached: bool = False) -> List[Dict[str, Any]]:
     """List files. Normally refreshes from /neocloud/ first; with cached=True
     it prints the local mirror and makes no request at all.
@@ -2072,7 +2054,7 @@ def cmd_ls(config: configparser.ConfigParser, config_path: str,
     that has files. Here that is opt-in, and the output says how stale it
     might be."""
     cloud = config["default"].get("cloud") or DEFAULT_CLOUD
-    cache_path = resolve_cache_path(config, config_path)
+    cache_path = cache_file(state)
 
     if cached:
         cache = load_cache(cache_path)
@@ -2088,7 +2070,7 @@ def cmd_ls(config: configparser.ConfigParser, config_path: str,
         def action(token: Optional[str]) -> Any:
             return refresh_cache(cloud, token, cache_path, debug=debug)
 
-        docs = with_reauth(action, config, config_path, debug=debug) or {}
+        docs = with_reauth(action, config, state, debug=debug) or {}
 
     groups = group_docs(docs)
 
@@ -2152,10 +2134,10 @@ def do_delete_batch(cloud: str, token: Optional[str], doc_ids: Sequence[str],
     return list(id_to_rev), not_found
 
 
-def cmd_del(config: configparser.ConfigParser, config_path: str,
+def cmd_del(config: configparser.ConfigParser, state: str,
             ids: Sequence[str], debug: bool = False) -> None:
     cloud = config["default"].get("cloud") or DEFAULT_CLOUD
-    cache_path = resolve_cache_path(config, config_path)
+    cache_path = cache_file(state)
 
     # One refresh up front, which costs a single _changes request and
     # gives the CURRENT revision of every document. That is what makes the
@@ -2168,7 +2150,7 @@ def cmd_del(config: configparser.ConfigParser, config_path: str,
         return refresh_cache(cloud, token, cache_path, debug=debug)
 
     try:
-        cached_docs = with_reauth(refresh, config, config_path, debug=debug) or {}
+        cached_docs = with_reauth(refresh, config, state, debug=debug) or {}
     except (BooxAPIError, BooxAuthError) as e:
         sys.stderr.write(
             f"my-boox: could not refresh before deleting ({e}); "
@@ -2204,7 +2186,7 @@ def cmd_del(config: configparser.ConfigParser, config_path: str,
         return do_delete_batch(cloud, token, targets, known_revs, debug=debug)
 
     try:
-        deleted, untracked = with_reauth(action, config, config_path, debug=debug)
+        deleted, untracked = with_reauth(action, config, state, debug=debug)
     except (BooxAPIError, BooxAuthError) as e:
         sys.stderr.write(f"my-boox: failed to delete: {e}\n")
         die(f"my-boox: none of the {len(targets)} document(s) were deleted", 204)
@@ -2232,19 +2214,15 @@ def cmd_del(config: configparser.ConfigParser, config_path: str,
 # ---------------------------------------------------------------------------
 
 class TestConfigHandling(unittest.TestCase):
-    def test_load_config_uses_defaults_and_saves(self) -> None:
+    def test_load_config_uses_defaults_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "my-boox.ini")
             config = load_config(config_path)
             self.assertEqual(config["default"]["cloud"], DEFAULT_CLOUD)
             self.assertEqual(_config_on_duplicate(config), "replace")
             self.assertEqual(config["default"]["send_skip_optional_calls"], "false")
-
-            save_config(config_path, config)
-            self.assertTrue(os.path.isfile(config_path))
-
-            reloaded = load_config(config_path)
-            self.assertEqual(reloaded["default"]["cloud"], DEFAULT_CLOUD)
+            self.assertNotIn("token", config["default"])
+            self.assertEqual(os.listdir(tmpdir), [])
 
     def test_site_conf_gives_the_search_and_the_offer(self) -> None:
         """The site file's values when it is there, the neutral ones when it
@@ -2262,6 +2240,7 @@ class TestConfigHandling(unittest.TestCase):
             with mock.patch.object(module, "SITE_CONF", site_file), \
                  mock.patch.dict(os.environ, env):
                 self.assertEqual(read_site(), Site())
+                self.assertEqual(read_site().data_base_dir, "/var/db")
                 self.assertEqual(config_search_paths(read_site())[0], home_conf)
 
                 os.mkdir(farm)
@@ -2274,6 +2253,9 @@ class TestConfigHandling(unittest.TestCase):
                     handle.write("[default]\n")
                 self.assertEqual(resolve_config_path(required=True),
                                  os.path.join(farm, "my-boox"))
+                user = pwd.getpwuid(os.getuid()).pw_name
+                self.assertEqual(state_dir(read_site()),
+                                 os.path.join("/srv/data", user, "my-boox"))
 
                 offer = no_config_offer(read_site())
                 self.assertNotIn(farm + os.sep, offer)
@@ -2328,10 +2310,8 @@ class TestConfigHandling(unittest.TestCase):
 class TestCacheAndGrouping(unittest.TestCase):
     def test_cache_round_trip_and_path_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = os.path.join(tmpdir, "my-boox.ini")
-            config = load_config(config_path)
-            cache_path = resolve_cache_path(config, config_path)
-            self.assertTrue(cache_path.endswith("my-boox.cache.json"))
+            cache_path = cache_file(tmpdir)
+            self.assertEqual(cache_path, os.path.join(tmpdir, "cache.json"))
 
             cache = {"last_seq": "0", "docs": {"abc": {"name": "report.pdf", "size": 42, "rev": "1-abc"}}}
             save_cache(cache_path, cache)
@@ -2373,11 +2353,19 @@ class TestCommandHandlers(unittest.TestCase):
     def test_with_reauth_retries_after_auth_failure(self) -> None:
         module = sys.modules[__name__]
         with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = os.path.join(tmpdir, "my-boox.ini")
+            # The real case (TODO A): the config is the site's offer, in a
+            # directory my-boox cannot write. The fresh token must land in
+            # the state directory, and the config must stay byte-identical.
+            conf_dir = os.path.join(tmpdir, "global")
+            os.mkdir(conf_dir)
+            config_path = os.path.join(conf_dir, "my-boox.conf")
+            text = "[default]\nemail = user@example.com\n"
+            with open(config_path, "w") as handle:
+                handle.write(text)
+            os.chmod(conf_dir, 0o500)   # TemporaryDirectory's cleanup restores it
             config = load_config(config_path)
-            config["default"]["email"] = "user@example.com"
-            config["default"]["token"] = "stale"
-            save_config(config_path, config)
+            state = os.path.join(tmpdir, "state", "me", "my-boox")
+            save_token(state, "stale")
 
             attempts = {"count": 0}
 
@@ -2395,18 +2383,21 @@ class TestCommandHandlers(unittest.TestCase):
                  mock.patch("builtins.input", return_value="123456"):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
-                    result = with_reauth(flaky_action, config, config_path, debug=False)
+                    result = with_reauth(flaky_action, config, state, debug=False)
 
             self.assertEqual(result, "fresh-token")
-            reloaded = load_config(config_path)
-            self.assertEqual(reloaded["default"]["token"], "fresh-token")
+            self.assertEqual(load_token(state), "fresh-token")
+            with open(config_path) as handle:
+                self.assertEqual(handle.read(), text)
+            self.assertEqual(os.stat(state).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(token_file(state)).st_mode & 0o777, 0o600)
 
     def test_send_updates_cache_for_new_upload(self) -> None:
         module = sys.modules[__name__]
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "my-boox.ini")
             config = load_config(config_path)
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
 
             sample = os.path.join(tmpdir, "sample.txt")
             with open(sample, "w") as handle:
@@ -2422,7 +2413,7 @@ class TestCommandHandlers(unittest.TestCase):
                                    return_value=("doc-1", "1-abc", "sample.txt", 11, "cb-1", "1-cb")):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    cmd_send(config, config_path, [sample], debug=False)
+                    cmd_send(config, tmpdir, [sample], debug=False)
 
             self.assertTrue(os.path.isfile(cache_path))
             cache = load_cache(cache_path)
@@ -2437,7 +2428,7 @@ class TestCommandHandlers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "my-boox.ini")
             config = load_config(config_path)
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
             cache = {
                 "last_seq": "0",
                 "docs": {
@@ -2452,7 +2443,7 @@ class TestCommandHandlers(unittest.TestCase):
                  mock.patch.object(module, "refresh_cache", return_value=cache["docs"]):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    groups = cmd_ls(config, config_path, debug=False)
+                    groups = cmd_ls(config, tmpdir, debug=False)
 
             self.assertEqual(len(groups), 2)
             self.assertEqual(groups[0]["name"], "report.pdf")
@@ -2464,7 +2455,7 @@ class TestCommandHandlers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "my-boox.ini")
             config = load_config(config_path)
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
             cache = {
                 "last_seq": "0",
                 "docs": {
@@ -2485,7 +2476,7 @@ class TestCommandHandlers(unittest.TestCase):
                  mock.patch.object(module, "do_delete_batch", side_effect=fake_delete):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    cmd_del(config, config_path, ["doc-a"], debug=False)
+                    cmd_del(config, tmpdir, ["doc-a"], debug=False)
 
             self.assertEqual(sorted(deleted), ["doc-a", "doc-b"])
             reloaded = load_cache(cache_path)
@@ -2599,7 +2590,7 @@ class TestRegressions(unittest.TestCase):
                  mock.patch.object(module, "refresh_cache", return_value=docs):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    groups = cmd_ls(config, config_path, debug=False)
+                    groups = cmd_ls(config, tmpdir, debug=False)
 
             self.assertEqual([g["name"] for g in groups[:2]],
                              ["new.pdf", "old.pdf"])  # newest first, no crash
@@ -2685,12 +2676,12 @@ class TestRegressions(unittest.TestCase):
             self.assertTrue(os.path.isfile(target))
 
     # -- '--create-config FILE' silently overwrote an existing config,
-    #    destroying the stored token.
+    #    destroying the user's settings.
     def test_create_config_refuses_to_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             existing = os.path.join(tmpdir, "my-boox.ini")
             with open(existing, "w") as handle:
-                handle.write("[default]\ntoken = precious\n")
+                handle.write("[default]\nemail = precious\n")
 
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
@@ -2701,16 +2692,15 @@ class TestRegressions(unittest.TestCase):
             with open(existing) as handle:
                 self.assertIn("precious", handle.read())
 
-    # -- the config holds a full account credential; it was written 0644.
-    def test_config_and_cache_are_written_owner_only(self) -> None:
+    # -- the token is a full account credential; it was once written 0644.
+    def test_token_and_cache_are_written_owner_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            config_path = os.path.join(tmpdir, "my-boox.ini")
-            config = load_config(config_path)
-            config["default"]["token"] = "secret-token"
-            save_config(config_path, config)
-            self.assertEqual(os.stat(config_path).st_mode & 0o777, 0o600)
+            state = os.path.join(tmpdir, "me", "my-boox")
+            save_token(state, "secret-token")
+            self.assertEqual(os.stat(state).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(token_file(state)).st_mode & 0o777, 0o600)
 
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(state)
             save_cache(cache_path, {"last_seq": "1", "docs": {}})
             self.assertEqual(os.stat(cache_path).st_mode & 0o777, 0o600)
 
@@ -2895,13 +2885,13 @@ class TestRegressions(unittest.TestCase):
                 with contextlib.redirect_stdout(stdout), \
                      contextlib.redirect_stderr(stderr), \
                      self.assertRaises(SystemExit) as ctx:
-                    cmd_send(config, config_path, paths, debug=False)
+                    cmd_send(config, tmpdir, paths, debug=False)
 
             # The good file still went, and the exit code reports the bad one.
             self.assertIn("sent: good.pdf", stdout.getvalue())
             self.assertIn("failed to upload bad.pdf", stderr.getvalue())
             self.assertEqual(ctx.exception.code, 204)
-            self.assertIn("doc-good", load_cache(resolve_cache_path(config, config_path))["docs"])
+            self.assertIn("doc-good", load_cache(cache_file(tmpdir))["docs"])
 
     def test_send_with_only_missing_files_exits_202(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2911,7 +2901,7 @@ class TestRegressions(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr), \
                  self.assertRaises(SystemExit) as ctx:
-                cmd_send(config, config_path,
+                cmd_send(config, tmpdir,
                          [os.path.join(tmpdir, "nope.pdf")], debug=False)
         self.assertEqual(ctx.exception.code, 202)
         self.assertIn("file not found", stderr.getvalue())
@@ -2922,7 +2912,7 @@ class TestRegressions(unittest.TestCase):
             config_path = os.path.join(tmpdir, "my-boox.ini")
             config = load_config(config_path)
             config["default"]["duplicate_check_on_send"] = "false"
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
             save_cache(cache_path, {"last_seq": "0", "docs": {
                 "older": {"name": "older.pdf", "size": 1, "rev": "1-o",
                           "updatedAt": 1}}})
@@ -2941,7 +2931,7 @@ class TestRegressions(unittest.TestCase):
                  mock.patch.object(module, "finalize_send",
                                    return_value=("doc-new", "1-n", "fresh.pdf", 1, None, None)):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    cmd_send(config, config_path, [sample], debug=False)
+                    cmd_send(config, tmpdir, [sample], debug=False)
 
             docs = load_cache(cache_path)["docs"]
             self.assertGreater(docs["doc-new"]["updatedAt"], 1)
@@ -2965,7 +2955,7 @@ class TestRegressions(unittest.TestCase):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr), \
                      self.assertRaises(SystemExit) as ctx:
-                    with_reauth(always_auth_error, config, config_path)
+                    with_reauth(always_auth_error, config, tmpdir)
 
         self.assertEqual(ctx.exception.code, 205)
         self.assertIn("not a terminal", stderr.getvalue())
@@ -3375,7 +3365,7 @@ class TestRegressions(unittest.TestCase):
                  mock.patch.object(module, "finalize_send",
                                    return_value=("d", "1-a", "x.txt", 1, None, None)):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    cmd_send(config, config_path, paths, debug=False)
+                    cmd_send(config, tmpdir, paths, debug=False)
 
             self.assertEqual(preamble.call_count, 1)
 
@@ -3389,7 +3379,7 @@ class TestRegressions(unittest.TestCase):
             with mock.patch.object(module, "send_preamble", preamble), \
                  contextlib.redirect_stderr(io.StringIO()), \
                  self.assertRaises(SystemExit):
-                cmd_send(config, config_path,
+                cmd_send(config, tmpdir,
                          [os.path.join(tmpdir, "nope.pdf")], debug=False)
         preamble.assert_not_called()
 
@@ -3549,7 +3539,7 @@ class TestRegressions(unittest.TestCase):
                                    return_value=("d", "1-a", "x.pdf", 1, None, None)):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    cmd_send(config, config_path, paths, debug=False)
+                    cmd_send(config, tmpdir, paths, debug=False)
 
         out = stdout.getvalue()
         self.assertIn("uploading: a.pdf (1/3)", out)
@@ -3613,7 +3603,7 @@ class TestRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "my-boox.conf")
             config = load_config(config_path)
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
             save_cache(cache_path, {
                 "last_seq": "9",
                 "refreshed_at": int(time.time()) - 7200,
@@ -3627,7 +3617,7 @@ class TestRegressions(unittest.TestCase):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(stdout), \
                      contextlib.redirect_stderr(stderr):
-                    groups = cmd_ls(config, config_path, cached=True)
+                    groups = cmd_ls(config, tmpdir, cached=True)
 
         refresh.assert_not_called()                 # zero network
         self.assertEqual([g["name"] for g in groups], ["kept.pdf"])
@@ -3643,7 +3633,7 @@ class TestRegressions(unittest.TestCase):
             stderr = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), \
                  contextlib.redirect_stderr(stderr):
-                groups = cmd_ls(config, config_path, cached=True)
+                groups = cmd_ls(config, tmpdir, cached=True)
         self.assertEqual(groups, [])
         self.assertIn("age unknown", stderr.getvalue())
 
@@ -3692,7 +3682,7 @@ class TestRegressions(unittest.TestCase):
             config_path = os.path.join(tmpdir, "my-boox.conf")
             config = load_config(config_path)
             config["default"]["on_duplicate_name"] = on_duplicate
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
             save_cache(cache_path, {"last_seq": "1", "docs": existing_docs})
 
             paths: List[str] = []
@@ -3718,7 +3708,7 @@ class TestRegressions(unittest.TestCase):
                                        item["size"], None, None)):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    cmd_send(config, config_path, paths, debug=False)
+                    cmd_send(config, tmpdir, paths, debug=False)
         return stdout.getvalue(), deleted
 
     def test_send_replaces_a_same_named_file_instead_of_skipping(self) -> None:
@@ -3784,7 +3774,7 @@ class TestRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "my-boox.conf")
             config = load_config(config_path)
-            cache_path = resolve_cache_path(config, config_path)
+            cache_path = cache_file(tmpdir)
             save_cache(cache_path, {"last_seq": "1", "docs": existing_docs})
             path = os.path.join(tmpdir, name)
             with open(path, "w") as handle:
@@ -3810,7 +3800,7 @@ class TestRegressions(unittest.TestCase):
                                        item["size"], None, None)):
                 stdout = io.StringIO()
                 with contextlib.redirect_stdout(stdout):
-                    cmd_send(config, config_path, [path], debug=False, force=force)
+                    cmd_send(config, tmpdir, [path], debug=False, force=force)
         return stdout.getvalue(), uploaded
 
     def test_identical_file_is_not_uploaded_again(self) -> None:
@@ -4065,7 +4055,7 @@ below.
 All three automatically handle authentication: if the stored token is
 missing, expired, or rejected by the server, my-boox requests a fresh
 6-digit verification code by email, prompts you for it, exchanges it for a
-new token, saves that token back to the config file, and retries the
+new token, saves it in the state directory (see CONFIG), and retries the
 command once -- no separate login step to run by hand.
 
 OPTIONS
@@ -4096,7 +4086,7 @@ OPTIONS
                     '--config=PATH' works too.
   --create-config [PATH]
                     Write a template config file to PATH. Refuses to
-                    overwrite an existing file (your token lives in there).
+                    overwrite an existing file (it holds your settings).
                     Without PATH, print the template to stdout instead (so
                     you can review it, or redirect it wherever you like) --
                     nothing is written to disk in that case.
@@ -4113,7 +4103,6 @@ CONFIG
 
       [default]
       email =
-      token =
       cloud = eur.boox.com
       api_pacing_seconds = 1.5
       api_retry_attempts = 5
@@ -4123,8 +4112,6 @@ api_retry_delays_repeat_seconds = 3, 10
 
   email  -- the address tied to your Onyx account. Required: this is who
             re-auth emails a fresh verification code to.
-  token  -- filled in automatically the first time you authenticate; leave
-            this blank in a fresh config.
   cloud  -- your BOOXDrop server region. 'eur.boox.com' for EU accounts,
             'push.boox.com' for US/VN.
   api_pacing_seconds       -- minimum interval between ANY two requests
@@ -4181,16 +4168,16 @@ api_retry_delays_repeat_seconds = 3, 10
             similarly redundant-looking call (saveAndPush) turned out to
             be required for delivery, so test on-device before trusting
             this for a real batch.
-  cache_path  -- where the local /neocloud/ mirror is kept. Blank (default)
-            uses '<config path>.cache.json'. Set an
-            absolute path to use somewhere else. See LOCAL CACHE below for
-            the file's structure.
 
-  The file is written 0600 (owner-only): 'token' is a full credential for
-  the account -- anything that can read it can send to and delete from the
-  device. my-boox re-writes the file at that mode every time it refreshes
-  the token; tighten an existing one by hand with:
-      chmod 600 ~/.my-boox.conf
+  my-boox only reads the config, so it may sit where you cannot write
+  (a site's offer directory). What my-boox writes is its STATE, in
+  <DATA_BASE_DIR>/<user>/my-boox/ (directory 0700, files 0600):
+      token       the account token, filled in the first time you
+                  authenticate. A full credential: anything that can read
+                  it can send to and delete from the device.
+      cache.json  the local /neocloud/ mirror (see LOCAL CACHE below).
+  <user> is the account my-boox runs as; DATA_BASE_DIR comes from
+  {SITE_CONF}, default /var/db.
 
   SEARCH ORDER (first match wins, no merging across locations):
       0. $MY_BOOX_CONFIG, if set and non-empty (wins outright)
@@ -4202,8 +4189,9 @@ api_retry_delays_repeat_seconds = 3, 10
       4. /usr/local/etc/my-boox.conf
 
   {SITE_CONF}, when there, is read before the config:
-  plain KEY="value" lines -- CONFIG_SEARCH_DIR, and CONFIG_OFFER_DIR with
-  CONFIG_OFFER_NOTE, the place offered first when no config is found.
+  plain KEY="value" lines -- DATA_BASE_DIR (where the state lives),
+  CONFIG_SEARCH_DIR, and CONFIG_OFFER_DIR with CONFIG_OFFER_NOTE, the
+  place offered first when no config is found.
   Without it, both are skipped; there but unreadable exits 207.
 
   Running a command with no config anywhere in that order exits 206,
@@ -4216,16 +4204,12 @@ api_retry_delays_repeat_seconds = 3, 10
   entirely for that single run.
 
 LOCAL CACHE
-  By default, '<config path>.cache.json' (e.g. ~/.my-boox.cache.json)
-  mirrors /neocloud/'s
+  <DATA_BASE_DIR>/<user>/my-boox/cache.json mirrors /neocloud/'s
   contents (id, name, size, rev, timestamps), refreshed incrementally on
   every 'ls' via one cheap _changes call plus a body fetch only for
   new/changed documents. This is what 'ls' and 'del' actually read/act on.
-  Set 'cache_path' in the config to use a different location instead (e.g.
-  to share one cache across configs, or keep it off a synced directory).
   Delete the cache file (or empty its "docs" object) to force a full
-  resync from scratch. See the comments in 'my-boox --create-config' for
-  the cache file's exact JSON structure.
+  resync from scratch.
 
 SELF-MANAGED VIRTUALENV
   my-boox has two dependencies (requests, oss2) and manages its own
@@ -4327,16 +4311,16 @@ def main(argv: Sequence[str]) -> int:
     if create_config_flag:
         if create_config_path:
             path = os.path.expanduser(create_config_path)
-            # Never clobber: by the time a config exists it holds a working
-            # token (and possibly a hand-tuned cache_path), and overwriting
-            # it with the blank template silently throws both away.
+            # Never clobber: by the time a config exists it holds the
+            # account's email and any hand-tuned values, and overwriting it
+            # with the blank template silently throws them away.
             if os.path.exists(path):
                 sys.stderr.write(
                     f"my-boox: refusing to overwrite existing file: {path}\n"
                     f"my-boox: remove it first, or write the template elsewhere\n"
                 )
                 return 201
-            _write_file_atomic(path, CONFIG_TEMPLATE, mode=0o600)
+            _write_file_atomic(path, CONFIG_TEMPLATE, mode=0o644)
             print(f"wrote template config to {path}")
         else:
             sys.stdout.write(CONFIG_TEMPLATE)
@@ -4378,6 +4362,7 @@ def main(argv: Sequence[str]) -> int:
         # vaguer "no email configured".
         config_path = resolve_config_path(required=True)
     config = load_config(config_path)
+    state = state_dir(read_site())
 
     global _api_pacing, _api_retry_attempts, _api_retry_delays
     global _api_retry_delays_repeat, _api_timeout
@@ -4400,18 +4385,18 @@ def main(argv: Sequence[str]) -> int:
             if not cmd_args:
                 sys.stderr.write("usage: my-boox send FILE [FILE...]\n")
                 return 201
-            cmd_send(config, config_path, cmd_args, debug=debug, force=force)
+            cmd_send(config, state, cmd_args, debug=debug, force=force)
             return 0
 
         if cmd in ("ls", "list"):
-            cmd_ls(config, config_path, debug=debug, cached=cached)
+            cmd_ls(config, state, debug=debug, cached=cached)
             return 0
 
         if cmd in ("del", "delete"):
             if not cmd_args:
                 sys.stderr.write("usage: my-boox del ID [ID...]\n")
                 return 201
-            cmd_del(config, config_path, cmd_args, debug=debug)
+            cmd_del(config, state, cmd_args, debug=debug)
             return 0
     except (BooxAPIError, BooxAuthError) as e:
         die(f"my-boox: {e}", 204)

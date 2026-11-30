@@ -37,12 +37,12 @@ Notable fixes and discoveries along the way:
   shape and blew up with a raw `TypeError: 'NoneType' object is not
   subscriptable` on any auth failure — and, due to a logic bug, an
   explicitly-passed fresh verification code was silently ignored in favor
-  of whatever stale token already sat in the config file, meaning a "fresh
+  of whatever stale token was already stored, meaning a "fresh
   login" could never actually happen. `my-boox` checks the HTTP status and
   the API's own `result_code` field, raises a specific exception on real
   auth failure, and always honors an explicit code over a stored token.
 - **Automatic re-authentication.** On an auth failure, it requests a fresh
-  verification code, prompts you for it, obtains a new token, saves it, and
+  verification code, prompts you for it, obtains a new token, saves it in its [state](#state), and
   retries the action once.
 - **The exact call sequence the BOOXDrop web client uses**, taken from HAR
   captures of a working browser upload and delete:
@@ -229,7 +229,6 @@ Template:
 ```ini
 [default]
 email =
-token =
 cloud = eur.boox.com
 api_pacing_seconds = 1.5
 api_retry_attempts = 5
@@ -238,13 +237,12 @@ api_retry_delays_repeat_seconds = 3, 10
 api_timeout_seconds = 30.0
 on_duplicate_name = replace
 force_send = false
-cache_path =
 ```
 
-Fill in `email` with the address tied to your Onyx account. Leave `token`
-blank — it gets filled in automatically the first time you run a command
-and go through the re-auth prompt. `cloud` is your BOOXDrop server region
-(`eur.boox.com` for EU, `push.boox.com` for US/VN).
+Fill in `email` with the address tied to your Onyx account. `cloud` is your
+BOOXDrop server region (`eur.boox.com` for EU, `push.boox.com` for US/VN).
+`my-boox` only reads the config, so it may sit where you cannot write — a
+site's offer directory, say; what it writes is its [state](#state).
 
 - `api_pacing_seconds` — minimum interval between **any** two requests this
   tool makes (`send`, `ls`, `del` alike, and every request within each of
@@ -326,12 +324,6 @@ and go through the re-auth prompt. `cloud` is your BOOXDrop server region
   (and two pacing intervals) per file. **Unverified** — a similarly
   redundant-looking call (`saveAndPush`) turned out to be required for
   delivery, so test on-device before trusting it for a real batch.
-- `cache_path` — where the local `/neocloud/` mirror is kept. Blank
-  (default) uses the config path with its extension replaced by
-  `.cache.json` (so `~/.my-boox.conf` -> `~/.my-boox.cache.json`). Set an
-  absolute path to use somewhere else — e.g. to share one cache across
-  multiple config files, or keep it off a synced/backed-up directory. See
-  [Local cache](#local-cache) below for the file's structure.
 
 ### Config file search order
 
@@ -353,19 +345,17 @@ to the search.
 
 `/LINKS/default/site.conf`, when it exists, is read before the config. It
 holds plain `KEY="value"` lines — parsed, never run — shared by every tool
-of a site. `my-boox` uses three of them:
+of a site. `my-boox` uses four of them:
 
+- `DATA_BASE_DIR` — where the [state](#state) lives (default `/var/db`)
 - `CONFIG_SEARCH_DIR` — searched first, as above
 - `CONFIG_OFFER_DIR` — offered first when no config is found, with
   `CONFIG_OFFER_NOTE` beside it (only while `CONFIG_SEARCH_DIR` is searched)
 
-Without the file, both steps are skipped. A file that is there but
-unreadable, or holds anything but plain `KEY="value"` lines, exits `207`.
-Environment variables of these names are never read.
-
-The config stores your account `token`, which is a full credential — anything
-that can read the file can send to and delete from your device. `my-boox`
-writes it `0600`. Tighten an older one with `chmod 600 ~/.my-boox.conf`.
+Without the file, the search and offer steps are skipped and the state is
+under `/var/db`. A file that is there but unreadable, or holds anything but
+plain `KEY="value"` lines, exits `207`. Environment variables of these names
+are never read.
 
 Check where it's currently resolving to:
 
@@ -379,15 +369,24 @@ Or point at a specific file for one run:
 my-boox --config /path/to/other.ini ls
 ```
 
+## State
+
+What `my-boox` writes lives in `<DATA_BASE_DIR>/<user>/my-boox/`, `<user>`
+being the account it runs as (directory `0700`, files `0600`):
+
+| file | holds |
+| --- | --- |
+| `token` | the account token, written the first time you go through the re-auth prompt and on every refresh. A full credential: anything that can read it can send to and delete from your device. |
+| `cache.json` | the [local cache](#local-cache) |
+
 ## Local cache
 
-By default, `<config path>.cache.json` mirrors `/neocloud/`'s
+`<DATA_BASE_DIR>/<user>/my-boox/cache.json` mirrors `/neocloud/`'s
 contents. `ls` refreshes it incrementally on every call — one cheap
 `_changes` request covering everything since the last known cursor, then a
 body fetch only for genuinely new or changed documents. The first `ls`
 after a clean slate pays the cost of fetching every file's body once;
-every call after that is cheap. Set `cache_path` in the config to use a
-different location. Delete the cache file (or empty its `"docs"` object,
+every call after that is cheap. Delete the cache file (or empty its `"docs"` object,
 keeping `"last_seq": "0"`) to force a full resync from scratch.
 
 `del` and `send` both update the cache directly rather than waiting for
