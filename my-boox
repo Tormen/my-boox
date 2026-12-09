@@ -360,13 +360,11 @@ def _config_bool(config: configparser.ConfigParser, key: str, default: bool) -> 
 
 
 # VERSION names the release these bytes are BASED on -- only a release commit
-# sets it.  SCRIPT_COMMIT is the commit this file was released from and
-# SCRIPT_RELEASE what `git describe --tags --long` said then (<nearest
-# tag>-<commits since it>-g<short sha>); both are written when tagging a
-# release, so a copy without its .git can still say what it is.
+# (`my-rollout release`) sets it, and stamps SCRIPT_COMMIT beside it with the
+# commit the release builds on, so a copy without its .git can still say what
+# it is.
 VERSION = "v3.1"
 SCRIPT_COMMIT = "a2d16db"
-SCRIPT_RELEASE = "v3.1-26-ga2d16db"
 
 
 def _script_build_id() -> str:
@@ -380,44 +378,19 @@ def _script_build_id() -> str:
         return "unknown"
 
 
-def _script_describe() -> str:
-    """git's own `describe --tags --long`, else the stamped value.  Git first:
-    in a checkout it is exact at every moment, while the stamp is written
-    BEFORE the release is tagged and so lags one release step.  A copy without
-    a .git beside it has only the stamp."""
-    script_dir = os.path.dirname(os.path.realpath(__file__))
+def _script_git(here: str, *args: str) -> str:
+    """git's answer in HERE, stripped; "" when git is missing or fails."""
     try:
-        r = subprocess.run(
-            ["git", "-c", "safe.directory=*", "-C", script_dir,
-             "describe", "--tags", "--long"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            desc = r.stdout.strip()
-            # describe answers about WHERE this file sits, not about what it
-            # is: a copy dropped in a foreign repo gets THAT repo's tags
-            # (/LINKS/global is one, and it holds the copies my-rollout
-            # promotes).  The stamped commit is the proof -- a repo that does
-            # not have it is not this tool's repo.
-            if SCRIPT_COMMIT:
-                own = subprocess.run(
-                    ["git", "-c", "safe.directory=*", "-C", script_dir,
-                     "cat-file", "-e", f"{SCRIPT_COMMIT}^{{commit}}"],
-                    capture_output=True, text=True, timeout=5)
-                if own.returncode != 0:
-                    return SCRIPT_RELEASE if SCRIPT_COMMIT else ""
-            return desc
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-C", here, *args],
+                           capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
-        pass
-    # The stamp is a PAIR, written together: without SCRIPT_COMMIT there is
-    # no stamp to fall back to, and a lone SCRIPT_RELEASE would be a release
-    # claim nothing backs -- an unstamped file says so.
-    return SCRIPT_RELEASE if SCRIPT_COMMIT else ""
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def _stamp_version() -> int:
-    """Record HEAD and git's describe string in this file, then AMEND the
-    commit they belong to, so the released bytes carry them.  Run it after
+    """Record HEAD in this file as SCRIPT_COMMIT, then AMEND the commit it
+    belongs to, so the released bytes carry it.  Run it after
     committing and BEFORE pushing -- the amend rewrites the commit -- and tag
     afterwards, or the tag lands on the commit the amend replaced.  The
     stamped sha lags HEAD by one: a commit cannot contain its own sha."""
@@ -462,15 +435,12 @@ def _stamp_version() -> int:
               file=sys.stderr)
         return 1
 
-    desc = git("describe", "--tags", "--long").stdout.strip()
     with open(self_path) as f:
         src = f.read()
     new_src, n1 = _re.subn(r'^SCRIPT_COMMIT\s*=.*$', f'SCRIPT_COMMIT = "{sha}"',
                            src, count=1, flags=_re.MULTILINE)
-    new_src, n2 = _re.subn(r'^SCRIPT_RELEASE\s*=.*$', f'SCRIPT_RELEASE = "{desc}"',
-                           new_src, count=1, flags=_re.MULTILINE)
-    if n1 != 1 or n2 != 1:
-        print("--stamp-version: could not find the stamp lines.", file=sys.stderr)
+    if n1 != 1:
+        print("--stamp-version: could not find the stamp line.", file=sys.stderr)
         return 1
     fd, tmp = tempfile.mkstemp(dir=here, prefix=".my-boox.stamp.")
     try:
@@ -486,7 +456,7 @@ def _stamp_version() -> int:
     if git("add", "--", rel).returncode != 0 or git("commit", "--amend", "--no-edit").returncode != 0:
         print("--stamp-version: git add/amend failed.", file=sys.stderr)
         return 1
-    print(f"stamped SCRIPT_COMMIT={sha} SCRIPT_RELEASE={desc or '<no tag yet>'} -- "
+    print(f"stamped SCRIPT_COMMIT={sha} -- "
           f"HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
     return 0
 
@@ -495,20 +465,32 @@ def _script_version_string() -> str:
     """What these bytes are: the release they are based on, whether they ARE
     it, and the id of the bytes themselves.
 
-        my-boox v3.1 (v3.1-0-g29bc91c: the v3.1 tag, build 1a2b3c4d5e6f)
-        my-boox v3.1+15 (v3.1-15-g29bc91c: 15 commit(s) past v3.1, unreleased,
-                         build 1a2b3c4d5e6f)
-    """
+        my-boox v3.1 (ce0c64a: the v3.1 release commit, build 1a2b3c4d5e6f)
+        my-boox v3.1+3 (ce0c64a..a1b2c3d: 3 commit(s) past the v3.1 release,
+                        unreleased, build 1a2b3c4d5e6f)
+        my-boox v3.1 (commit a2d16db, build 1a2b3c4d5e6f)
+
+    The release commit is the last one that changed the VERSION line, never a
+    tag: `my-rollout release` does not tag, so the nearest tag lags every
+    release.  The commits past it are counted only in a repository whose top
+    is this file's folder: in a shared container, or a foreign repository
+    holding promoted copies, every commit counted would be a stranger's --
+    there, as in a copy with no git, the stamp speaks."""
+    path = os.path.realpath(__file__)
+    here = os.path.dirname(path)
     build = _script_build_id()
-    desc = _script_describe()
-    head, _sep, sha = desc.rpartition("-g")
-    tag, _sep2, count = head.rpartition("-")
-    if sha and tag and count.isdigit():
-        n = int(count)
-        if n == 0:
-            return f"my-boox {VERSION} ({desc}: the {tag} tag, build {build})"
-        return (f"my-boox {VERSION}+{n} ({desc}: {n} commit(s) past {tag}, "
-                f"unreleased, build {build})")
+    top = _script_git(here, "rev-parse", "--show-toplevel")
+    if top and os.path.realpath(top) == here:
+        base = _script_git(here, "log", "-n", "1", "--format=%h", "-G", "^VERSION = ",
+                           "--", os.path.basename(path))
+        head = _script_git(here, "rev-parse", "--short", "HEAD")
+        count = _script_git(here, "rev-list", "--count", f"{base}..HEAD") if base else ""
+        if head and count.isdigit():
+            n = int(count)
+            if n == 0:
+                return f"my-boox {VERSION} ({base}: the {VERSION} release commit, build {build})"
+            return (f"my-boox {VERSION}+{n} ({base}..{head}: {n} commit(s) past the "
+                    f"{VERSION} release, unreleased, build {build})")
     if SCRIPT_COMMIT:
         return f"my-boox {VERSION} (commit {SCRIPT_COMMIT}, build {build})"
     return f"my-boox {VERSION} (build {build}, unstamped)"
@@ -2567,6 +2549,60 @@ class TestRegressions(unittest.TestCase):
     """One test per failure actually observed in a real run (or reproduced
     from one). Each names the symptom it locks down."""
 
+    # -- sh/my-appleRAID on ada, 2026-12-09: after the untagged v8.3 release
+    #    (`my-rollout release` does not tag) and one commit, --version read
+    #    'v8.3+27 (v8.2-27-g6f0cfe9: 27 commit(s) past v8.2 ...)' -- the
+    #    number from the release, the count from the last tag.
+    def test_version_counts_from_the_release_commit_not_the_tag(self) -> None:
+        module = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = os.path.realpath(os.path.join(tmpdir, "repo"))
+            os.mkdir(repo)
+            tool = os.path.join(repo, "my-boox")
+
+            def git(*args: str, cwd: str = repo) -> str:
+                return subprocess.run(
+                    ["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                     "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+                     "-c", "core.hooksPath=/dev/null", *args],
+                    check=True, capture_output=True, text=True).stdout.strip()
+
+            def commit(path: str, text: str, msg: str) -> None:
+                with open(path, "w") as f:
+                    f.write(text)
+                git("add", "--", os.path.relpath(path, repo))
+                git("commit", "-q", "-m", msg)
+
+            def version_line(at: str) -> str:
+                with mock.patch.object(module, "__file__", at), \
+                     mock.patch.object(module, "VERSION", "v8.3"), \
+                     mock.patch.object(module, "SCRIPT_COMMIT", "0000000"):
+                    return _script_version_string()
+
+            git("init", "-q")
+            commit(tool, 'VERSION = "v8.2"\n', "v8.2")
+            git("tag", "v8.2")
+            commit(tool, 'VERSION = "v8.3"\n', "release v8.3")
+            release = git("rev-parse", "--short", "HEAD")
+            self.assertRegex(version_line(tool),
+                             rf"^my-boox v8\.3 \({release}: the v8\.3 release commit, build ")
+
+            commit(os.path.join(repo, "README.md"), "x\n", "one commit past it")
+            head = git("rev-parse", "--short", "HEAD")
+            line = version_line(tool)
+            self.assertRegex(line, rf"^my-boox v8\.3\+1 \({release}\.\.{head}: 1 commit\(s\) "
+                                   r"past the v8\.3 release, unreleased, build ")
+            self.assertNotIn("v8.2", line)
+
+            # The same file inside a shared repository (a folder below its
+            # top): the commits there are not all its own, so nothing is
+            # counted -- the stamp speaks, as in a copy with no git.
+            sub = os.path.join(repo, "py", "my-boox")
+            os.makedirs(sub)
+            commit(os.path.join(sub, "my-boox"), 'VERSION = "v8.3"\n', "a sibling's tool")
+            self.assertRegex(version_line(os.path.join(sub, "my-boox")),
+                             r"^my-boox v8\.3 \(commit 0000000, build [0-9a-f]{12}\)$")
+
     # -- 'ls' against a live account crashed with
     #    "TypeError: '>' not supported between instances of 'str' and 'int'"
     #    because /neocloud/ returned updatedAt as a string for some docs.
@@ -4096,7 +4132,7 @@ OPTIONS
                     smoke, core, commands, regressions, or all
                     (default: all).
   -h, --help         Show this help and exit.
-  -V, --version      Show version and git commit, then exit.
+  -V, --version      Show the version, its release commit and build id, then exit.
 
 CONFIG
   my-boox reads a config file named 'my-boox.conf', in this format:

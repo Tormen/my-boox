@@ -444,12 +444,21 @@ stderr.
 my-boox --version
 ```
 
-Prints the version and the git commit it's actually running from (with a
-`-dirty` suffix if the working tree has uncommitted changes). Prefers the
-live commit from the repo on disk; falls back to a baked-in placeholder
-only if this copy was moved somewhere without its `.git` directory.
+Prints the release the bytes are based on, whether they are it, and a build
+id (the first 12 hex of the file's SHA-256), so two installs are compared by
+running `--version` on each:
 
-Current release: **v5.8**.
+```
+my-boox v3.1 (ce0c64a: the v3.1 release commit, build 1a2b3c4d5e6f)
+my-boox v3.1+3 (ce0c64a..a1b2c3d: 3 commit(s) past the v3.1 release, unreleased, build 1a2b3c4d5e6f)
+my-boox v3.1 (commit a2d16db, build 1a2b3c4d5e6f)
+```
+
+The release commit is the last commit that changed the `VERSION` line (a
+release need not be tagged). Commits past it are counted only in a checkout
+of this repository itself; a copy elsewhere -- without git, or inside
+another repository -- prints the commit stamped at its release
+(`SCRIPT_COMMIT`).
 
 ## Type checking
 
