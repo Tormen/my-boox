@@ -58,7 +58,7 @@ the account token and the local cache are its state, kept 0600 in
   cloud = eur.boox.com
 
 err codes:
-  201  wrong usage / missing arg / unknown command / refused to overwrite
+  201  wrong usage / missing arg / unknown command or option / refused to overwrite
   202  send: every failure was a locally missing file
   203  a dependency (requests, oss2) is missing -- venv absent or partial
   204  action failed even after re-auth retry, or a file failed to upload
@@ -3898,6 +3898,16 @@ class TestRegressions(unittest.TestCase):
         self.assertEqual(rc, 201)
         self.assertIn("only applies to 'send'", stderr.getvalue())
 
+    def test_an_unknown_option_is_named_an_option_not_a_command(self) -> None:
+        # Real case: 'my-boox --stamp-version' after that option was removed
+        # said "unknown command: --stamp-version (expected send, ls, or del)".
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = main(["--no-such-option"])
+        self.assertEqual(rc, 201)
+        self.assertIn("unknown option: --no-such-option", stderr.getvalue())
+        self.assertNotIn("unknown command", stderr.getvalue())
+
     def test_delete_rejects_an_unparseable_revision(self) -> None:
         with self.assertRaises(BooxAPIError):
             neocloud_delete_doc("example.invalid", "sess", "docid", "no-dash-here")
@@ -4267,7 +4277,7 @@ EXAMPLES
   my-boox -D ls                        # with raw API responses on stderr
 
 EXIT CODES
-  201  wrong usage / missing arg / unknown command / refused to overwrite
+  201  wrong usage / missing arg / unknown command or option / refused to overwrite
   202  send: every failure was a file that does not exist locally (if
        anything else failed too, 204 wins)
   203  a dependency (requests, oss2) is missing -- the managed venv is
@@ -4372,6 +4382,9 @@ def main(argv: Sequence[str]) -> int:
     cmd = rest[0]
     cmd_args = rest[1:]
 
+    if cmd.startswith("-"):
+        sys.stderr.write(f"my-boox: unknown option: {cmd} (see --help)\n")
+        return 201
     if cmd not in KNOWN_CMDS:
         sys.stderr.write(f"my-boox: unknown command: {cmd} (expected send, ls, or del)\n")
         return 201
