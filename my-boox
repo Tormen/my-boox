@@ -388,79 +388,6 @@ def _script_git(here: str, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-def _stamp_version() -> int:
-    """Record HEAD in this file as SCRIPT_COMMIT, then AMEND the commit it
-    belongs to, so the released bytes carry it.  Run it after
-    committing and BEFORE pushing -- the amend rewrites the commit -- and tag
-    afterwards, or the tag lands on the commit the amend replaced.  The
-    stamped sha lags HEAD by one: a commit cannot contain its own sha."""
-    import re as _re
-    import shutil
-    import tempfile
-    self_path = os.path.realpath(__file__)
-    here = os.path.dirname(self_path)
-
-    def git(*a: str) -> "subprocess.CompletedProcess[str]":
-        return subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
-
-    if git("rev-parse", "--git-dir").returncode != 0:
-        print("--stamp-version: not a git checkout -- nothing to stamp.", file=sys.stderr)
-        return 1
-    sha = git("rev-parse", "--short", "HEAD").stdout.strip()
-    if not sha:
-        print("--stamp-version: no commit to stamp from.", file=sys.stderr)
-        return 1
-    if (git("rev-parse", "--abbrev-ref", "@{upstream}").returncode == 0
-            and git("merge-base", "--is-ancestor", "HEAD", "@{upstream}").returncode == 0):
-        print("--stamp-version: HEAD is already pushed -- amending it would rewrite "
-              "published history. Commit, stamp, THEN push.", file=sys.stderr)
-        return 1
-    # The repo may be SHARED -- other sessions commit here too -- and an amend
-    # rewrites whatever HEAD happens to be.  Stamp only the commit that
-    # carries THIS file: if HEAD does not touch it, HEAD is someone else's.
-    if not git("show", "--name-only", "--format=", "HEAD", "--",
-               os.path.basename(self_path)).stdout.strip():
-        print("--stamp-version: HEAD does not touch this file -- it is not this file's "
-              "commit (commit it first; in a shared repo the amend would rewrite "
-              "someone else's).", file=sys.stderr)
-        return 1
-    staged = git("diff", "--cached", "--name-only").stdout.split()
-    if staged:
-        print("--stamp-version: something is staged -- the amend would fold it in: "
-              f"{' '.join(staged)}", file=sys.stderr)
-        return 1
-    rel = os.path.basename(self_path)
-    if git("diff", "--quiet", "--", rel).returncode != 0:
-        print("--stamp-version: this script has uncommitted edits -- commit them first.",
-              file=sys.stderr)
-        return 1
-
-    with open(self_path) as f:
-        src = f.read()
-    new_src, n1 = _re.subn(r'^SCRIPT_COMMIT\s*=.*$', f'SCRIPT_COMMIT = "{sha}"',
-                           src, count=1, flags=_re.MULTILINE)
-    if n1 != 1:
-        print("--stamp-version: could not find the stamp line.", file=sys.stderr)
-        return 1
-    fd, tmp = tempfile.mkstemp(dir=here, prefix=".my-boox.stamp.")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(new_src)
-        shutil.copymode(self_path, tmp)
-        os.replace(tmp, self_path)
-    except OSError as e:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        print(f"--stamp-version: could not install the stamped file: {e}", file=sys.stderr)
-        return 1
-    if git("add", "--", rel).returncode != 0 or git("commit", "--amend", "--no-edit").returncode != 0:
-        print("--stamp-version: git add/amend failed.", file=sys.stderr)
-        return 1
-    print(f"stamped SCRIPT_COMMIT={sha} -- "
-          f"HEAD is now {git('rev-parse', '--short', 'HEAD').stdout.strip()}")
-    return 0
-
-
 def _script_version_string() -> str:
     """What these bytes are: the release they are based on, whether they ARE
     it, and the id of the bytes themselves.
@@ -3898,6 +3825,15 @@ class TestRegressions(unittest.TestCase):
         self.assertEqual(rc, 201)
         self.assertIn("only applies to 'send'", stderr.getvalue())
 
+    def test_stamp_version_is_gone_my_rollout_release_stamps(self) -> None:
+        # SCRIPT_COMMIT has one owner, 'my-rollout release', which stamps it
+        # in the release commit itself; my-boox's own amend-HEAD stamp is gone.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = main(["--stamp-version"])
+        self.assertEqual(rc, 201)
+        self.assertIn("unknown option: --stamp-version", stderr.getvalue())
+
     def test_an_unknown_option_is_named_an_option_not_a_command(self) -> None:
         # Real case: 'my-boox --stamp-version' after that option was removed
         # said "unknown command: --stamp-version (expected send, ls, or del)".
@@ -4345,8 +4281,6 @@ def main(argv: Sequence[str]) -> int:
         elif a in ("-V", "--version"):
             print(_script_version_string())
             return 0
-        elif a == "--stamp-version":
-            return _stamp_version()
         else:
             rest.append(a)
         i += 1
