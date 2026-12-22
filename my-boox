@@ -43,6 +43,7 @@ Usage:
   my-boox [-D|--debug] [--config PATH] [-f|--force] send <FILE> [FILE...]
   my-boox [-D|--debug] [--config PATH] [-c|--cached] ls|list
   my-boox [-D|--debug] [--config PATH] del|delete <ID> [ID...]
+  my-boox [-D|--debug] [--config PATH] --install
   my-boox [--config [PATH]]         # print resolved config path and exit
   my-boox [--create-config [PATH]]  # print (or write) a template config
 
@@ -67,6 +68,7 @@ err codes:
   206  no config file found, or the --config PATH given does not exist
   207  /LINKS/default/site.conf is there but unreadable, or holds a line
        that is not a plain KEY="value"
+  208  --install failed (needs root, unknown target user, or firewall_cli failed)
   130  interrupted with Ctrl-C
 """
 
@@ -144,6 +146,8 @@ def _should_skip_venv_bootstrap(argv: Optional[Sequence[str]] = None) -> bool:
     args = sys.argv[1:] if argv is None else argv
     if any(arg == "--run-tests" or arg.startswith("--run-tests=") for arg in args):
         return True
+    if any(arg == "--install" or arg.startswith("--install=") for arg in args):
+        return True
     if any(arg in ("-h", "--help", "-V", "--version") for arg in args):
         return True
     # 'ls --cached' reads the local mirror and makes no request, so it needs
@@ -206,12 +210,16 @@ import re
 import calendar
 import locale
 import pwd
+import shlex
+import shutil
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass
 
 DEFAULT_CLOUD = "eur.boox.com"
+DEFAULT_FIREWALL_CLI = "my-little-snitch"
+OSS_UPLOAD_DOMAIN = "aliyuncs.com"
 CONFIG_NAME = "my-boox.conf"
 CONFIG_ENV_VAR = "MY_BOOX_CONFIG"
 # The one site-specific path in this tool: the site's settings for every
@@ -251,6 +259,8 @@ api_timeout_seconds = 30.0
 on_duplicate_name = replace
 force_send = false
 send_skip_optional_calls = false
+firewall_cli = my-little-snitch
+run_as_user =
 """
 
 # Defaults for the config keys above -- also used as load_config()'s
@@ -456,6 +466,7 @@ class Site:
     config_search_dir: str = ""
     config_offer_dir: str = ""
     config_offer_note: str = ""
+    my_user: str = ""
 
 
 # KEY="value", KEY='value' or a bare KEY=value, optionally a trailing comment.
@@ -490,7 +501,8 @@ def read_site() -> Site:
     return Site(data_base_dir=values.get("DATA_BASE_DIR") or Site.data_base_dir,
                 config_search_dir=values.get("CONFIG_SEARCH_DIR", ""),
                 config_offer_dir=values.get("CONFIG_OFFER_DIR", ""),
-                config_offer_note=values.get("CONFIG_OFFER_NOTE", ""))
+                config_offer_note=values.get("CONFIG_OFFER_NOTE", ""),
+                my_user=values.get("MY_USER", ""))
 
 
 def _home_config() -> str:
@@ -2119,6 +2131,306 @@ def cmd_del(config: configparser.ConfigParser, state: str,
 
 
 # ---------------------------------------------------------------------------
+# --install: write outgoing firewall allow rules for my-boox's Python(s)
+# ---------------------------------------------------------------------------
+
+def _resolve_firewall_cli(config: configparser.ConfigParser) -> Tuple[Optional[str], bool, str]:
+    """Locate the configured firewall CLI (`firewall_cli` in [default]).
+
+    Returns (executable_path, is_explicit, configured_value):
+    - key absent: defaults to DEFAULT_FIREWALL_CLI looked up on PATH; absent
+      on PATH is not an error (strangers without the tool get a host list).
+    - key explicitly empty: disabled cleanly.
+    - key explicitly non-empty: must exist and be executable (else 208)."""
+    has_key = config.has_option("default", "firewall_cli")
+    raw = config["default"].get("firewall_cli", "").strip() if has_key else DEFAULT_FIREWALL_CLI
+    if not raw:
+        return None, True, ""
+    if os.sep in raw:
+        expanded = os.path.expanduser(raw)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return expanded, has_key, raw
+        return None, has_key, raw
+    return shutil.which(raw), has_key, raw
+
+
+def _preliminary_install_user(site: Site) -> Optional[Tuple[str, str, str]]:
+    """Best-effort target user before the config file is loaded, used only to
+    locate a user's ~/.my-boox.conf when --install runs as root."""
+    candidates: List[Tuple[str, str]] = []
+    if site.my_user.strip():
+        candidates.append((site.my_user.strip(), f"MY_USER, {SITE_CONF}"))
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    if sudo_user and sudo_user != "root":
+        candidates.append((sudo_user, "SUDO_USER"))
+    if os.geteuid() != 0:
+        try:
+            candidates.append((pwd.getpwuid(os.getuid()).pw_name, "current user"))
+        except KeyError:
+            pass
+    for name, source in candidates:
+        try:
+            pw = pwd.getpwnam(name)
+        except KeyError:
+            continue
+        if pw.pw_uid != 0:
+            return pw.pw_name, pw.pw_dir, source
+    return None
+
+
+def _resolve_install_config(config_override: Optional[str], site: Site,
+                            prelim_home: Optional[str]) -> Tuple[Optional[str], configparser.ConfigParser]:
+    """Locate the config for --install. Explicit --config or $MY_BOOX_CONFIG
+    must exist (206). Otherwise search the site search dir, the target user's
+    home (so root still reads ~/.my-boox.conf), ~, /etc, and /usr/local/etc;
+    if none exists, fall back to the defaults so --install still works on a
+    fresh machine."""
+    if config_override:
+        path = os.path.expanduser(config_override)
+        if not os.path.isfile(path):
+            die(f"my-boox: config file not found: {path}", 206)
+        return path, load_config(path)
+
+    env_path = os.environ.get(CONFIG_ENV_VAR, "").strip()
+    if env_path:
+        path = os.path.expanduser(env_path)
+        if not os.path.isfile(path):
+            die(
+                f"my-boox: ${CONFIG_ENV_VAR} points at a file that does not "
+                f"exist: {path}",
+                206,
+            )
+        return path, load_config(path)
+
+    searched = config_search_paths(site)
+    if prelim_home:
+        user_conf = os.path.join(prelim_home, "." + CONFIG_NAME)
+        if user_conf not in searched:
+            insert_at = 2 if site.config_search_dir else 0
+            searched = searched[:insert_at] + [user_conf] + searched[insert_at:]
+    for p in searched:
+        if os.path.isfile(p):
+            return p, load_config(p)
+    return None, load_config("")
+
+
+def _install_target_user(config: configparser.ConfigParser, site: Site) -> Tuple[str, str, str]:
+    """Resolve (canonical_user, home_dir, source) for --install's --owner and
+    venv lookup. Refuses root or an unknown user (208): rules owned by root
+    do not match the user's runs."""
+    name = ""
+    source = ""
+    cfg_user = config["default"].get("run_as_user", "").strip()
+    if cfg_user:
+        name, source = cfg_user, "run_as_user in config"
+    elif site.my_user.strip():
+        name, source = site.my_user.strip(), f"MY_USER, {SITE_CONF}"
+    else:
+        sudo_user = os.environ.get("SUDO_USER", "").strip()
+        if sudo_user and sudo_user != "root":
+            name, source = sudo_user, "SUDO_USER"
+        elif os.geteuid() != 0:
+            try:
+                name, source = pwd.getpwuid(os.getuid()).pw_name, "current user"
+            except KeyError:
+                pass
+
+    if not name:
+        die(
+            "my-boox: --install as root needs a target user -- set "
+            "run_as_user in my-boox.conf, MY_USER in site.conf, or run via sudo",
+            208,
+        )
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        die(f"my-boox: {source} names {name!r}, which is no user on this machine", 208)
+    if pw.pw_uid == 0:
+        die(
+            f"my-boox: {source} names {name!r} (root) -- name the non-root user "
+            f"who runs my-boox",
+            208,
+        )
+    if pw.pw_name != name:
+        source += f" (spelled {name!r})"
+    return pw.pw_name, pw.pw_dir, source
+
+
+def _install_pythons(user_home: str) -> List[Tuple[str, str]]:
+    """Distinct Python interpreters my-boox may connect with: the user's
+    managed venv Python (if present) and the base Python running this script,
+    deduplicated by realpath. When the venv points to an older Homebrew
+    Python than the current base Python, both get rules."""
+    raw: List[Tuple[str, str]] = []
+    venv_py = os.path.join(user_home, ".python.venv", "my-boox", "bin", "python3")
+    if os.path.exists(venv_py):
+        raw.append(("venv", venv_py))
+    elif os.path.lexists(venv_py):
+        sys.stderr.write(
+            f"my-boox: warning: venv python symlink is broken ({venv_py}); skipping it\n"
+        )
+    if sys.executable:
+        raw.append(("base", sys.executable))
+
+    out: List[Tuple[str, str]] = []
+    seen: Dict[str, int] = {}
+    for label, path in raw:
+        real = os.path.realpath(path)
+        if real in seen:
+            idx = seen[real]
+            prev_label, prev_path = out[idx]
+            out[idx] = (f"{prev_label}/{label}", prev_path)
+        else:
+            seen[real] = len(out)
+            out.append((label, path))
+    return out
+
+
+def _install_remotes(cloud: str) -> List[Tuple[str, bool, str]]:
+    """Outgoing tcp/443 endpoints my-boox connects to: (remote, is_host, why)."""
+    return [
+        (cloud, True, "BOOX cloud API & /neocloud/"),
+        (OSS_UPLOAD_DOMAIN, False, f"BOOXDrop OSS upload (*.{OSS_UPLOAD_DOMAIN})"),
+    ]
+
+
+def _run_firewall_cli(argv: Sequence[str], debug: bool = False) -> Tuple[int, str]:
+    """Single owner of firewall_cli invocations. See README 'Firewall tool
+    contract' for the expected argv, stdout/stderr, and exit codes."""
+    if debug:
+        sys.stderr.write(f" >>> {shlex.join(argv)}\n")
+    try:
+        r = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        die(f"my-boox: firewall_cli failed to run ({shlex.join(argv)}): {e}", 208)
+    out = (r.stdout or "") + (r.stderr or "")
+    if debug and out.strip():
+        for ln in out.strip().splitlines():
+            sys.stderr.write(f"    ~ {ln}\n")
+    return r.returncode, out
+
+
+def cmd_install(config_override: Optional[str] = None, debug: bool = False) -> int:
+    """Write outgoing Little Snitch allow rules via firewall_cli (default
+    my-little-snitch) for my-boox's venv and base Python(s) to the configured
+    BOOX cloud host and BOOXDrop OSS upload domain (tcp/443), together with
+    each rule's 'any via' twin (for runs started from a terminal or IDE)."""
+    site = read_site()
+    prelim = _preliminary_install_user(site)
+    config_path, config = _resolve_install_config(
+        config_override, site, prelim[1] if prelim else None
+    )
+    cloud = (config["default"].get("cloud", "").strip() or DEFAULT_CLOUD)
+    remotes = _install_remotes(cloud)
+    cli_path, cli_explicit, cli_raw = _resolve_firewall_cli(config)
+
+    if cli_path is None:
+        if cli_explicit and cli_raw:
+            die(
+                f"my-boox: firewall_cli = {cli_raw!r} was not found or is not "
+                f"executable -- fix it in the config or leave it empty to skip",
+                208,
+            )
+        user_home = prelim[1] if prelim else os.path.expanduser("~")
+        pythons = _install_pythons(user_home)
+        why_skip = (
+            "firewall_cli is empty in config"
+            if cli_explicit
+            else f"{DEFAULT_FIREWALL_CLI} is not on PATH"
+        )
+        print(f" >>> my-boox --install: no firewall rules written ({why_skip})")
+        print(f"    > config:  {config_path or '(none -- using default cloud)'}  (cloud = {cloud})")
+        print("    > allow these outgoing tcp/443 endpoints in whatever firewall you run:")
+        for label, py_path in pythons:
+            print(f"   > python ({label}): {py_path}")
+        for remote, is_host, desc in remotes:
+            shown = remote if is_host else f"*.{remote}"
+            print(f"   > {shown}  tcp/443  ({desc})")
+        return 0
+
+    owner, user_home, owner_from = _install_target_user(config, site)
+    if os.geteuid() != 0:
+        cfg_flag = f" --config {shlex.quote(config_override)}" if config_override else ""
+        die(
+            f"my-boox: writing firewall rules via {cli_path} needs root "
+            f"(owner: {owner}) -- run: sudo my-boox{cfg_flag} --install",
+            208,
+        )
+
+    pythons = _install_pythons(user_home)
+    print(" >>> my-boox --install")
+    print(f"    > config:  {config_path or '(none -- using default cloud)'}  (cloud = {cloud})")
+    print(f"    > owner:   {owner}  ({owner_from})")
+    for label, py_path in pythons:
+        print(f"    > python:  {py_path}  ({label})")
+    print(f" >>> writing firewall rules via {cli_path} (program + any-via twin)")
+
+    all_already = True
+    for label, py_path in pythons:
+        py_tag = f"  [{label}]" if len(pythons) > 1 else ""
+        for remote, is_host, desc in remotes:
+            kind_args = ["--host"] if is_host else []
+            kind_word = "host" if is_host else "domain"
+            argvs = (
+                [cli_path, "allow", "go", py_path, remote, *kind_args,
+                 "--port", "443", "--owner", owner],
+                [cli_path, "allow", "go", "any", remote, *kind_args,
+                 "--port", "443", "--via", py_path, "--owner", owner],
+            )
+            rcs: List[int] = []
+            denies: List[str] = []
+            row_added = False
+            row_already = False
+            for argv in argvs:
+                rc, out = _run_firewall_cli(argv, debug=debug)
+                rcs.append(rc)
+                for ln in out.splitlines():
+                    low = ln.lower()
+                    if "deny" in low or "removing " in low:
+                        denies.append(ln.strip())
+                    if "added:" in low:
+                        row_added = True
+                    if "already there" in low:
+                        row_already = True
+                if rc != 0:
+                    print(f"   > {remote} ({kind_word}, tcp/443){py_tag}  "
+                          f"[rc {' '.join(map(str, rcs))}]")
+                    for ln in denies:
+                        print(f"       {ln}")
+                    tail = out.strip()[-400:]
+                    die(
+                        f"my-boox: {shlex.join(argv)} failed [rc {rc}]"
+                        + (f":\n  {tail}" if tail else ""),
+                        208,
+                    )
+            is_already = row_already and not row_added
+            if not is_already:
+                all_already = False
+            status = "  (already there)" if is_already else ""
+            print(f"   > {remote} ({kind_word}, tcp/443){py_tag}  {desc}  "
+                  f"[rc {' '.join(map(str, rcs))}]{status}")
+            for ln in denies:
+                print(f"       {ln}")
+
+    total = len(pythons) * len(remotes)
+    if all_already:
+        print(f" >>> firewall rules: {total} target(s) (program + any-via) "
+              f"already in place for {owner}")
+    else:
+        print(f" >>> firewall rules: {total} target(s) (program + any-via) "
+              f"applied for {owner}")
+        print("    > a stored rule is not a matching rule: proof is the next "
+              "run getting through")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Self-contained tests
 # ---------------------------------------------------------------------------
 
@@ -2394,6 +2706,310 @@ class TestCommandHandlers(unittest.TestCase):
             self.assertIn("deleted: doc-b", stdout.getvalue())
 
 
+class TestInstall(unittest.TestCase):
+    """Tests for --install driving firewall_cli with a small fake stub that
+    honours the contract documented in README."""
+
+    def _make_fw_stub(self, tmpdir: str, log_path: str, *,
+                      rc: int = 0, out: str = " >>> added: ok\n",
+                      err: str = "") -> str:
+        stub = os.path.join(tmpdir, "fake-fw")
+        script = (
+            "#!/bin/sh\n"
+            f"IFS='|'; printf '%s\\n' \"$*\" >> {shlex.quote(log_path)}\n"
+            + (f"printf '%s' {shlex.quote(out)}\n" if out else "")
+            + (f"printf '%s' {shlex.quote(err)} >&2\n" if err else "")
+            + f"exit {rc}\n"
+        )
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(stub, 0o755)
+        return stub
+
+    def _fake_pw(self, name: str, uid: int, home: str) -> pwd.struct_passwd:
+        return pwd.struct_passwd((name, "x", uid, uid, name, home, "/bin/sh"))
+
+    def test_install_writes_cloud_and_oss_rules_with_any_via_twin(self) -> None:
+        """Real case (horse, 2026-12-22): venv Python points to a different
+        interpreter than base Python (e.g. python@3.14 vs python@3.15), and
+        config selects push.boox.com. Both interpreters get host rules for
+        the configured cloud and domain rules for aliyuncs.com (tcp/443),
+        each with its 'any via' twin."""
+        module = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            user_home = os.path.join(tmpdir, "home_alice")
+            venv_bin = os.path.join(user_home, ".python.venv", "my-boox", "bin")
+            os.makedirs(venv_bin)
+            # Distinct real target from sys.executable (simulating python@3.14 venv)
+            venv_target = os.path.join(tmpdir, "python3.14-real")
+            with open(venv_target, "w", encoding="utf-8") as fh:
+                fh.write("")
+            venv_py = os.path.join(venv_bin, "python3")
+            os.symlink(venv_target, venv_py)
+
+            log_path = os.path.join(tmpdir, "fw.log")
+            stub = self._make_fw_stub(tmpdir, log_path)
+            conf = os.path.join(tmpdir, "my-boox.conf")
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\ncloud = push.boox.com\nfirewall_cli = {stub}\n")
+            site_file = os.path.join(tmpdir, "site.conf")
+            with open(site_file, "w", encoding="utf-8") as fh:
+                fh.write('MY_USER="alice"\n')
+
+            alice_pw = self._fake_pw("alice", 501, user_home)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(module, "SITE_CONF", site_file), \
+                 mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=alice_pw), \
+                 contextlib.redirect_stdout(stdout), \
+                 contextlib.redirect_stderr(stderr):
+                rc = main(["--config", conf, "--install"])
+
+            self.assertEqual(rc, 0, stderr.getvalue())
+            self.assertEqual(stderr.getvalue(), "")
+            with open(log_path, encoding="utf-8") as fh:
+                calls = [line.split("|") for line in fh.read().splitlines()]
+
+            base_py = sys.executable
+            expected = [
+                ["allow", "go", venv_py, "push.boox.com", "--host", "--port", "443", "--owner", "alice"],
+                ["allow", "go", "any", "push.boox.com", "--host", "--port", "443", "--via", venv_py, "--owner", "alice"],
+                ["allow", "go", venv_py, "aliyuncs.com", "--port", "443", "--owner", "alice"],
+                ["allow", "go", "any", "aliyuncs.com", "--port", "443", "--via", venv_py, "--owner", "alice"],
+                ["allow", "go", base_py, "push.boox.com", "--host", "--port", "443", "--owner", "alice"],
+                ["allow", "go", "any", "push.boox.com", "--host", "--port", "443", "--via", base_py, "--owner", "alice"],
+                ["allow", "go", base_py, "aliyuncs.com", "--port", "443", "--owner", "alice"],
+                ["allow", "go", "any", "aliyuncs.com", "--port", "443", "--via", base_py, "--owner", "alice"],
+            ]
+            self.assertEqual(calls, expected)
+            self.assertIn("push.boox.com", stdout.getvalue())
+            self.assertIn("aliyuncs.com", stdout.getvalue())
+            self.assertIn("4 target(s) (program + any-via) applied for alice", stdout.getvalue())
+
+    def test_install_deduplicates_when_venv_matches_base_or_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            user_home = os.path.join(tmpdir, "home_alice")
+            os.makedirs(user_home)
+            log_path = os.path.join(tmpdir, "fw.log")
+            stub = self._make_fw_stub(tmpdir, log_path)
+            conf = os.path.join(tmpdir, "my-boox.conf")
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\ncloud = eur.boox.com\nfirewall_cli = {stub}\nrun_as_user = alice\n")
+            alice_pw = self._fake_pw("alice", 501, user_home)
+
+            # 1. No venv yet -> base Python alone (4 calls) and no venv created
+            with mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=alice_pw), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = main(["--config", conf, "--install"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(os.path.join(user_home, ".python.venv")))
+            with open(log_path, encoding="utf-8") as fh:
+                calls = [line.split("|") for line in fh.read().splitlines()]
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(calls[0][2], sys.executable)
+
+            # 2. Venv symlink points to sys.executable -> deduplicated (4 calls, not 8)
+            venv_bin = os.path.join(user_home, ".python.venv", "my-boox", "bin")
+            os.makedirs(venv_bin)
+            venv_py = os.path.join(venv_bin, "python3")
+            os.symlink(sys.executable, venv_py)
+            os.unlink(log_path)
+            with mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=alice_pw), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = main(["--config", conf, "--install"])
+            self.assertEqual(rc, 0)
+            with open(log_path, encoding="utf-8") as fh:
+                calls = [line.split("|") for line in fh.read().splitlines()]
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(calls[0][2], venv_py)
+            self.assertEqual(len(_install_pythons(user_home)), 1)
+            self.assertEqual(_install_pythons(user_home)[0][0], "venv/base")
+
+    def test_install_as_root_reads_target_users_home_config(self) -> None:
+        module = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root_home = os.path.join(tmpdir, "root")
+            user_home = os.path.join(tmpdir, "home_alice")
+            os.makedirs(root_home)
+            os.makedirs(user_home)
+            log_path = os.path.join(tmpdir, "fw.log")
+            stub = self._make_fw_stub(tmpdir, log_path)
+            with open(os.path.join(user_home, ".my-boox.conf"), "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\ncloud = push.boox.com\nfirewall_cli = {stub}\n")
+            site_file = os.path.join(tmpdir, "site.conf")
+            with open(site_file, "w", encoding="utf-8") as fh:
+                fh.write('MY_USER="alice"\n')
+
+            alice_pw = self._fake_pw("alice", 501, user_home)
+            stdout = io.StringIO()
+            with mock.patch.object(module, "SITE_CONF", site_file), \
+                 mock.patch.dict(os.environ, {"HOME": root_home, CONFIG_ENV_VAR: ""}), \
+                 mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=alice_pw), \
+                 contextlib.redirect_stdout(stdout):
+                rc = main(["--install"])
+
+            self.assertEqual(rc, 0)
+            with open(log_path, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn("|push.boox.com|--host|", text)
+            self.assertIn(os.path.join(user_home, ".my-boox.conf"), stdout.getvalue())
+
+    def test_install_without_config_uses_default_cloud_and_missing_override_exits_206(self) -> None:
+        module = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            empty_home = os.path.join(tmpdir, "home")
+            os.makedirs(empty_home)
+            # Explicit --config pointing at a missing file must still exit 206
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                main(["--config", os.path.join(tmpdir, "nope.conf"), "--install"])
+            self.assertEqual(ctx.exception.code, 206)
+
+            # No config anywhere and no firewall tool on PATH -> clean exit 0 with default cloud
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {"HOME": empty_home, CONFIG_ENV_VAR: "", "PATH": ""}), \
+                 mock.patch.object(module, "config_search_paths", return_value=[]), \
+                 contextlib.redirect_stdout(stdout):
+                rc = main(["--install"])
+            self.assertEqual(rc, 0)
+            self.assertIn(DEFAULT_CLOUD, stdout.getvalue())
+            self.assertIn(f"*.{OSS_UPLOAD_DOMAIN}", stdout.getvalue())
+
+    def test_install_requires_root_when_firewall_cli_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "fw.log")
+            stub = self._make_fw_stub(tmpdir, log_path)
+            conf = os.path.join(tmpdir, "my-boox.conf")
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\nfirewall_cli = {stub}\n")
+
+            stderr = io.StringIO()
+            with mock.patch.object(os, "geteuid", return_value=501), \
+                 contextlib.redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit) as ctx:
+                main(["--config", conf, "--install"])
+            self.assertEqual(ctx.exception.code, 208)
+            self.assertIn("needs root", stderr.getvalue())
+            self.assertIn("sudo my-boox", stderr.getvalue())
+            self.assertFalse(os.path.exists(log_path))
+
+    def test_install_firewall_cli_empty_vs_explicit_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Explicit empty -> clean skip, exit 0 even as non-root
+            conf_empty = os.path.join(tmpdir, "empty.conf")
+            with open(conf_empty, "w", encoding="utf-8") as fh:
+                fh.write("[default]\ncloud = eur.boox.com\nfirewall_cli =\n")
+            stdout = io.StringIO()
+            with mock.patch.object(os, "geteuid", return_value=501), \
+                 contextlib.redirect_stdout(stdout):
+                rc = main(["--config", conf_empty, "--install"])
+            self.assertEqual(rc, 0)
+            self.assertIn("firewall_cli is empty", stdout.getvalue())
+            self.assertIn("eur.boox.com", stdout.getvalue())
+            self.assertIn("*.aliyuncs.com", stdout.getvalue())
+
+            # Explicit non-existent path -> exit 208, never silently skipped
+            conf_bad = os.path.join(tmpdir, "bad.conf")
+            with open(conf_bad, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\nfirewall_cli = {tmpdir}/missing-fw\n")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                main(["--config", conf_bad, "--install"])
+            self.assertEqual(ctx.exception.code, 208)
+            self.assertIn("missing-fw", stderr.getvalue())
+
+    def test_install_reports_failure_forwards_denies_and_marks_already_there(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            user_home = os.path.join(tmpdir, "home_alice")
+            os.makedirs(user_home)
+            alice_pw = self._fake_pw("alice", 501, user_home)
+            log_path = os.path.join(tmpdir, "fw.log")
+
+            # 1. Non-zero exit from firewall_cli -> exit 208 naming command & output
+            stub_fail = self._make_fw_stub(tmpdir, log_path, rc=1, out="", err="boom: roundtrip required\n")
+            conf = os.path.join(tmpdir, "my-boox.conf")
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\nfirewall_cli = {stub_fail}\nrun_as_user = alice\n")
+            stderr = io.StringIO()
+            with mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=alice_pw), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit) as ctx:
+                main(["--config", conf, "--install"])
+            self.assertEqual(ctx.exception.code, 208)
+            self.assertIn("failed [rc 1]", stderr.getvalue())
+            self.assertIn("boom: roundtrip required", stderr.getvalue())
+
+            # 2. Forwarded deny/removing lines & idempotent 'already there' report
+            stub_ok = self._make_fw_stub(
+                tmpdir, log_path, rc=0,
+                out=" >>> removing 1a2b3c: stale deny\n >>> already there: rule\n",
+            )
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\nfirewall_cli = {stub_ok}\nrun_as_user = alice\n")
+            stdout = io.StringIO()
+            with mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=alice_pw), \
+                 contextlib.redirect_stdout(stdout):
+                rc = main(["--config", conf, "--install"])
+            self.assertEqual(rc, 0)
+            self.assertIn("removing 1a2b3c: stale deny", stdout.getvalue())
+            self.assertIn("already in place for alice", stdout.getvalue())
+
+    def test_install_rejects_bad_args_and_target_user_errors(self) -> None:
+        module = sys.modules[__name__]
+        for bad_argv, expected in (
+            (["--install", "go"], "takes no 'go'"),
+            (["--install", "ls"], "takes no command or arguments"),
+            (["--install=foo"], "takes no argument"),
+            (["--force", "--install"], "only applies to 'send'"),
+            (["--cached", "--install"], "only applies to 'ls'"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = main(bad_argv)
+            self.assertEqual(rc, 201, bad_argv)
+            self.assertIn(expected, stderr.getvalue(), bad_argv)
+
+        self.assertTrue(_should_skip_venv_bootstrap(["--install"]))
+        self.assertTrue(_should_skip_venv_bootstrap(["--install", "ls"]))
+
+        # Running as root with no run_as_user, no MY_USER, no SUDO_USER -> 208
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "fw.log")
+            stub = self._make_fw_stub(tmpdir, log_path)
+            conf = os.path.join(tmpdir, "my-boox.conf")
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\nfirewall_cli = {stub}\n")
+            stderr = io.StringIO()
+            with mock.patch.object(module, "SITE_CONF", os.path.join(tmpdir, "no-site.conf")), \
+                 mock.patch.dict(os.environ, {"SUDO_USER": ""}), \
+                 mock.patch.object(os, "geteuid", return_value=0), \
+                 contextlib.redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit) as ctx:
+                main(["--config", conf, "--install"])
+            self.assertEqual(ctx.exception.code, 208)
+            self.assertIn("needs a target user", stderr.getvalue())
+
+            # run_as_user = root -> 208
+            with open(conf, "w", encoding="utf-8") as fh:
+                fh.write(f"[default]\nfirewall_cli = {stub}\nrun_as_user = root\n")
+            stderr = io.StringIO()
+            root_pw = self._fake_pw("root", 0, "/var/root")
+            with mock.patch.object(os, "geteuid", return_value=0), \
+                 mock.patch.object(pwd, "getpwnam", return_value=root_pw), \
+                 contextlib.redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit) as ctx:
+                main(["--config", conf, "--install"])
+            self.assertEqual(ctx.exception.code, 208)
+            self.assertIn("root", stderr.getvalue())
+
+
 def _run_action(action: Callable[[Optional[str]], Any], *_a: Any, **_k: Any) -> Any:
     """with_reauth stand-in for tests: run the action with a dummy token."""
     return action("token")
@@ -2592,6 +3208,7 @@ class TestRegressions(unittest.TestCase):
 
         skips_venv = [
             ["--config"], ["--help"], ["-h"], ["--version"], ["-V"],
+            ["--install"], ["--config", "/tmp/x.ini", "--install"],
             ["--create-config"], ["--create-config", "/tmp/x.ini"],
             ["--create-config=/tmp/x.ini"], ["--run-tests"], ["--run-tests=core"],
         ]
@@ -3910,7 +4527,7 @@ def run_self_tests(selected_group: Optional[str] = None) -> int:
     groups: Dict[str, List[type]] = {
         "smoke": [TestCliBehavior],
         "core": [TestConfigHandling, TestCacheAndGrouping],
-        "commands": [TestCommandHandlers],
+        "commands": [TestCommandHandlers, TestInstall],
         "regressions": [TestRegressions],
     }
     groups["all"] = [case for cases in groups.values() for case in cases]
@@ -3960,6 +4577,7 @@ def print_usage(to: Any = sys.stderr) -> None:
         "usage: my-boox [-D|--debug] [--config PATH] [-f|--force] send <FILE> [FILE...]\n"
         "       my-boox [-D|--debug] [--config PATH] ls|list\n"
         "       my-boox [-D|--debug] [--config PATH] del|delete <ID> [ID...]\n"
+        "       my-boox [-D|--debug] [--config PATH] --install\n"
         "       my-boox [--config [PATH]]\n"
         "       my-boox [--create-config [PATH]]\n"
         "       my-boox [--run-tests [GROUP]]\n"
@@ -3980,6 +4598,7 @@ USAGE
   my-boox [-D|--debug] [--config PATH] send <FILE> [FILE...]
   my-boox [-D|--debug] [--config PATH] ls|list
   my-boox [-D|--debug] [--config PATH] del|delete <ID> [ID...]
+  my-boox [-D|--debug] [--config PATH] --install
   my-boox [--config [PATH]]
   my-boox [--create-config [PATH]]
   my-boox [--run-tests [GROUP]]
@@ -4073,6 +4692,13 @@ OPTIONS
                     you can review it, or redirect it wherever you like) --
                     nothing is written to disk in that case.
                     '--create-config=PATH' works too.
+  --install          Write outgoing firewall allow rules (via firewall_cli,
+                    default 'my-little-snitch') for my-boox's venv and base
+                    Python(s) to the configured cloud host and BOOXDrop OSS
+                    upload endpoint (*.aliyuncs.com, tcp/443), together with
+                    each rule's 'any via' twin. Needs root when firewall_cli
+                    is present; without it, prints the endpoints to allow
+                    and exits 0. Takes no 'go' or command arguments.
   --run-tests [GROUP]
                     Run the built-in self-tests. GROUP can be one of:
                     smoke, core, commands, regressions, or all
@@ -4150,6 +4776,12 @@ api_retry_delays_repeat_seconds = 3, 10
             similarly redundant-looking call (saveAndPush) turned out to
             be required for delivery, so test on-device before trusting
             this for a real batch.
+  firewall_cli             -- firewall command used by '--install' (default
+            'my-little-snitch', looked up on PATH). Set to empty to skip
+            firewall rule writing; see README for the command contract.
+  run_as_user              -- target user for '--install' rule ownership and
+            venv lookup when running as root. Empty (default): uses MY_USER
+            from {SITE_CONF}, else SUDO_USER.
 
   my-boox only reads the config, so it may sit where you cannot write
   (a site's offer directory). What my-boox writes is its STATE, in
@@ -4211,6 +4843,7 @@ EXAMPLES
   my-boox del <id1> <id2>
   my-boox ls --cached                  # instant, from the local mirror
   my-boox -D ls                        # with raw API responses on stderr
+  sudo my-boox --install               # write Little Snitch allow rules
 
 EXIT CODES
   201  wrong usage / missing arg / unknown command or option / refused to overwrite
@@ -4226,6 +4859,7 @@ EXIT CODES
        given does not exist)
   207  {SITE_CONF} is there but unreadable, or holds a line
        that is not a plain KEY="value"
+  208  --install failed (needs root, unknown target user, or firewall_cli failed)
   130  interrupted with Ctrl-C
 """)
 
@@ -4236,6 +4870,8 @@ def main(argv: Sequence[str]) -> int:
     config_flag = False
     create_config_flag = False
     create_config_path = None
+    install_flag = False
+    install_bad_arg: Optional[str] = None
     run_tests = False
     test_group = None
     cached = False
@@ -4267,6 +4903,11 @@ def main(argv: Sequence[str]) -> int:
         elif a.startswith("--create-config="):
             create_config_flag = True
             create_config_path = a.split("=", 1)[1] or None
+        elif a == "--install":
+            install_flag = True
+        elif a.startswith("--install="):
+            install_flag = True
+            install_bad_arg = a.split("=", 1)[1]
         elif a == "--run-tests":
             run_tests = True
             if i + 1 < len(argv) and argv[i + 1] not in KNOWN_CMDS and not argv[i + 1].startswith("-"):
@@ -4305,6 +4946,32 @@ def main(argv: Sequence[str]) -> int:
         else:
             sys.stdout.write(CONFIG_TEMPLATE)
         return 0
+
+    if install_flag:
+        if install_bad_arg is not None:
+            sys.stderr.write(
+                f"my-boox: --install takes no argument (got {install_bad_arg!r})\n"
+            )
+            return 201
+        if force:
+            sys.stderr.write("my-boox: --force only applies to 'send' (got '--install')\n")
+            return 201
+        if cached:
+            sys.stderr.write("my-boox: --cached only applies to 'ls' (got '--install')\n")
+            return 201
+        if rest:
+            if rest == ["go"]:
+                sys.stderr.write(
+                    "my-boox: --install takes no 'go' (adding allow rules is "
+                    "undoable) -- run 'my-boox --install'\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"my-boox: --install takes no command or arguments "
+                    f"(got {' '.join(rest)!r})\n"
+                )
+            return 201
+        return cmd_install(config_override=config_override, debug=debug)
 
     if not rest:
         if config_flag:

@@ -201,6 +201,45 @@ The first run sets up `~/.python.venv/my-boox` automatically (installs
 `requests` and `oss2` into it) and re-execs itself under it. Every run
 after that is instant.
 
+### Firewall rules (`--install`)
+
+On macOS with Little Snitch (or any firewall tool implementing the contract
+below), run as root so `my-boox` is never held at a connection alert:
+
+```sh
+sudo my-boox --install
+```
+
+`--install` writes outgoing `tcp/443` allow rules for `my-boox`'s venv
+Python (if present) and base Python to:
+
+- the configured `cloud` host (`eur.boox.com` or `push.boox.com`, `--host`)
+- the BOOXDrop OSS upload endpoint (`aliyuncs.com`, covering `*.aliyuncs.com`)
+
+together with each rule's `any via <python>` twin (so runs launched from a
+terminal, IDE, or agent session are covered as well). Without a firewall
+tool on `PATH` (or with `firewall_cli =` empty), `--install` needs no root,
+prints the Python paths and endpoints to allow, and exits `0`.
+
+#### Firewall tool contract (`firewall_cli`)
+
+`firewall_cli` in `[default]` names the program `--install` calls (default
+`my-little-snitch`, looked up on `PATH`; empty disables rule writing). One
+implementation is [my-little-snitch](https://github.com/Tormen/my-little-snitch).
+For each Python interpreter and each endpoint, `my-boox --install` invokes:
+
+```sh
+<firewall_cli> allow go <python> <remote> [--host] --port 443 --owner <user>
+<firewall_cli> allow go any <remote> [--host] --port 443 --via <python> --owner <user>
+```
+
+with stdin `/dev/null` and a 120 s timeout (`--host` is passed for the
+configured cloud host, omitted for the `aliyuncs.com` domain). Exit `0`
+means the rule is in place (lines containing `already there` mark an
+idempotent run; lines mentioning `deny` or `removing ` are forwarded to the
+output); any non-zero exit aborts `--install` with exit `208` and prints
+the failing command and its output on stderr.
+
 ## Migrating from v2.x
 
 Run the one-time cleanup script once, before using v3.0 for the first
@@ -237,6 +276,9 @@ api_retry_delays_repeat_seconds = 3, 10
 api_timeout_seconds = 30.0
 on_duplicate_name = replace
 force_send = false
+send_skip_optional_calls = false
+firewall_cli = my-little-snitch
+run_as_user =
 ```
 
 Fill in `email` with the address tied to your Onyx account. `cloud` is your
@@ -324,6 +366,12 @@ site's offer directory, say; what it writes is its [state](#state).
   (and two pacing intervals) per file. **Unverified** — a similarly
   redundant-looking call (`saveAndPush`) turned out to be required for
   delivery, so test on-device before trusting it for a real batch.
+- `firewall_cli` — firewall command called by `--install` (default
+  `my-little-snitch`, looked up on `PATH`). Set to empty to skip rule
+  writing; see [Firewall tool contract](#firewall-tool-contract-firewall_cli).
+- `run_as_user` — target user for `--install` rule ownership (`--owner`)
+  and venv lookup when running as root. When empty (default), `--install`
+  uses `MY_USER` from `/LINKS/default/site.conf`, else `SUDO_USER`.
 
 ### Config file search order
 
@@ -351,6 +399,8 @@ of a site. `my-boox` uses four of them:
 - `CONFIG_SEARCH_DIR` — searched first, as above
 - `CONFIG_OFFER_DIR` — offered first when no config is found, with
   `CONFIG_OFFER_NOTE` beside it (only while `CONFIG_SEARCH_DIR` is searched)
+- `MY_USER` — target user for `--install` when run as root without
+  `run_as_user` in the config
 
 Without the file, the search and offer steps are skipped and the state is
 under `/var/db`. A file that is there but unreadable, or holds anything but
@@ -491,6 +541,7 @@ strict's default and reports zero.
 | 205 | re-auth step itself failed (no email configured, no code entered, stdin not a terminal, or the request-code/obtain-token call failed) |
 | 206 | no config file found, or the `--config PATH` given does not exist |
 | 207 | `/LINKS/default/site.conf` is there but unreadable, or holds a line that is not a plain `KEY="value"` |
+| 208 | `--install` failed (needs root, unknown target user, or `firewall_cli` failed) |
 | 130 | interrupted with Ctrl-C |
 
 ## License
