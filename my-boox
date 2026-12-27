@@ -2,7 +2,10 @@
 """
 my-boox -- send, list, and delete files on an Onyx BOOX device via BOOXDrop.
 
-Self-contained single-file CLI. v3.0 is a deliberate breaking rewrite: it
+Single-file CLI; its one question at the terminal is asked by my_term.py
+(py/my-term), which lies beside it or in ../lib/my-boox.
+
+v3.0 is a deliberate breaking rewrite: it
 drops all reliance on Onyx's legacy `api/1/push/message` listing (which is
 not reliably kept in sync with real device state -- confirmed repeatedly to
 keep showing files long after they were actually deleted, and to sometimes
@@ -61,7 +64,8 @@ the account token and the local cache are its state, kept 0600 in
 err codes:
   201  wrong usage / missing arg / unknown command or option / refused to overwrite
   202  send: every failure was a locally missing file
-  203  a dependency (requests, oss2) is missing -- venv absent or partial
+  203  a dependency is missing: requests or oss2 (venv absent or partial),
+       or my_term.py when the emailed code has to be asked for
   204  action failed even after re-auth retry, or a file failed to upload
   205  re-auth step itself failed (no email configured / no code entered /
        stdin not a terminal / request-code or obtain-token call failed)
@@ -77,8 +81,10 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import select
 import sys
 import tempfile
+import threading
 import unittest
 from types import TracebackType
 from typing import (Any, Callable, Dict, List, NoReturn, Optional,
@@ -221,6 +227,9 @@ DEFAULT_CLOUD = "eur.boox.com"
 DEFAULT_FIREWALL_CLI = "my-little-snitch"
 OSS_UPLOAD_DOMAIN = "aliyuncs.com"
 CONFIG_NAME = "my-boox.conf"
+MY_TERM = "my_term.py"
+MY_TERM_HOME = "https://github.com/Tormen/my-term"
+NOTE_COMMAND_TIMEOUT = 60   # seconds
 CONFIG_ENV_VAR = "MY_BOOX_CONFIG"
 # The one site-specific path in this tool: the site's settings for every
 # tool, read by read_site. Tests point it at a file of their own.
@@ -261,6 +270,7 @@ force_send = false
 send_skip_optional_calls = false
 firewall_cli = my-little-snitch
 run_as_user =
+note_command =
 """
 
 # Defaults for the config keys above -- also used as load_config()'s
@@ -577,7 +587,8 @@ def resolve_config_path(required: bool = False) -> str:
 
 
 def load_config(path: str) -> configparser.ConfigParser:
-    config = configparser.ConfigParser()
+    # No interpolation: a % is a plain character (note_command = printf '%s').
+    config = configparser.ConfigParser(interpolation=None)
     if os.path.isfile(path):
         config.read(path)
     if "default" not in config:
@@ -622,9 +633,10 @@ def _write_file_atomic(path: str, text: str, mode: int = 0o600) -> None:
 
 
 # ---------------------------------------------------------------------------
-# State: the account token and the local cache, the two files my-boox
-# writes. Never beside the config: the config may sit where the user cannot
-# write (the site's offer directory is root's) or where others can read.
+# State: the account token, the local cache and the images pasted into
+# notes -- all that my-boox writes. Never beside the config: the config may
+# sit where the user cannot write (the site's offer directory is root's) or
+# where others can read.
 # ---------------------------------------------------------------------------
 
 def state_dir(site: Site) -> str:
@@ -639,6 +651,10 @@ def token_file(state: str) -> str:
 
 def cache_file(state: str) -> str:
     return os.path.join(state, "cache.json")
+
+
+def notes_dir(state: str) -> str:
+    return os.path.join(state, "notes")
 
 
 def load_token(state: str) -> Optional[str]:
@@ -1569,6 +1585,90 @@ def write_docs_batch(cloud: str, session_id: str, items: Sequence[Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# The question for the emailed code -- the one place where my-boox waits for
+# the person, asked by my_term, the terminal module of py/my-term.
+# ---------------------------------------------------------------------------
+
+def my_term_places(script: str) -> List[str]:
+    """Where my_term.py may lie for SCRIPT, this file with its links
+    followed: beside it (a checkout: a link into my-term's), or in
+    ../lib/my-boox (a deployed copy's part)."""
+    here = os.path.dirname(script)
+    return [os.path.join(here, MY_TERM),
+            os.path.join(os.path.dirname(here), "lib", "my-boox", MY_TERM)]
+
+
+def require_my_term() -> None:
+    """Make `import my_term` work, or die saying where it was looked for."""
+    places = my_term_places(os.path.realpath(__file__))
+    found = next((p for p in places if os.path.isfile(p)), None)
+    if found is None:
+        die(
+            f"my-boox: {MY_TERM} is missing, which asks for the emailed code "
+            f"(looked for {' and '.join(places)}) -- it is part of {MY_TERM_HOME}",
+            203,
+        )
+    if os.path.dirname(found) not in sys.path:
+        sys.path.append(os.path.dirname(found))
+
+
+def ask_code(email: str, note_command: str, state: str) -> str:
+    """The emailed code as typed; "" when the question was left without one
+    (an empty line, Esc, the input's end, or b once its note is written)."""
+    import my_term
+    while True:
+        text, how = my_term.line(
+            f"Check {email} for the 6-digit code, then enter it ([w]rite, [b]ack): ",
+            stdin=sys.stdin, stdout=sys.stderr)
+        answer = text.strip()
+        if how != "enter":
+            return ""
+        if answer.lower() not in ("w", "b"):
+            return answer
+        written = write_note("the question for the 6-digit code", note_command, state)
+        if written and answer.lower() == "b":
+            return ""
+
+
+def write_note(about: str, note_command: str, state: str) -> bool:
+    """A note about ABOUT, written in my_term's editor: printed, and given to
+    NOTE_COMMAND when one is set. False when nothing was written."""
+    import my_term
+    # Made here, 0700 each: the editor would make them open to others, and
+    # before the first authentication the state directory does not exist yet.
+    for folder in (state, notes_dir(state)):
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    try:
+        got = my_term.edit(f"my-boox, {about}: your note", notes_dir(state),
+                           stdin=sys.stdin, stdout=sys.stderr)
+    except (EOFError, KeyboardInterrupt):   # Ctrl-C throws away the note, not the run
+        return False
+    if got is None or not (got.text.strip() or got.images):
+        return False
+    note = "\n".join([f"my-boox, {about}: {got.text}",
+                      *(f"image {i}: {path}" for i, path in enumerate(got.images, 1))])
+    sys.stderr.write(f"note: {note}\n")
+    if note_command:
+        sys.stderr.write(f"my-boox: {hand_over_note(note_command, note)}\n")
+    return True
+
+
+def hand_over_note(note_command: str, note: str) -> str:
+    """Run NOTE_COMMAND with NOTE as its last argument; what came of it, in
+    one line with the exit status."""
+    try:
+        r = subprocess.run(["/bin/sh", "-c", note_command + ' "$1"', "my-boox", note],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace", timeout=NOTE_COMMAND_TIMEOUT)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return f"note_command failed: {e}"
+    if r.returncode == 0:
+        return "the note is given to note_command [0]"
+    said = (r.stderr.strip() or r.stdout.strip()).splitlines()
+    return f"note_command failed [{r.returncode}]" + (f": {said[-1]}" if said else "")
+
+
+# ---------------------------------------------------------------------------
 # Re-auth wrapper
 # ---------------------------------------------------------------------------
 
@@ -1597,10 +1697,9 @@ def with_reauth(action: Callable[[Optional[str]], Any],
             )
         cloud = config["default"].get("cloud") or DEFAULT_CLOUD
 
-        # Checked BEFORE requesting a code: the re-auth flow blocks on
-        # input(), so under cron or any other non-tty caller it would
-        # otherwise burn a real verification code and then die on EOFError
-        # with a traceback instead of a diagnosis.
+        # Both checked BEFORE requesting a code: a question that cannot be
+        # asked -- no terminal (cron), no my_term.py -- would otherwise burn
+        # a real verification code.
         if not sys.stdin.isatty():
             die(
                 "my-boox: token rejected and stdin is not a terminal -- re-auth "
@@ -1608,6 +1707,7 @@ def with_reauth(action: Callable[[Optional[str]], Any],
                 "once to refresh the token, then re-run this.",
                 205,
             )
+        require_my_term()
 
         sys.stderr.write("my-boox: auth failed, requesting a fresh verification code...\n")
         try:
@@ -1616,7 +1716,7 @@ def with_reauth(action: Callable[[Optional[str]], Any],
             die(f"my-boox: requesting verification code failed: {e2}", 205)
         sys.stderr.write("Code for token requested. Check email.\n")
 
-        code = input(f"Check {email} for the 6-digit code, then enter it: ").strip()
+        code = ask_code(email, config["default"].get("note_command", "").strip(), state)
         if not code:
             die("my-boox: no code entered, aborting", 205)
 
@@ -2631,7 +2731,7 @@ class TestCommandHandlers(unittest.TestCase):
             with mock.patch.object(module, "do_request_code"), \
                  mock.patch.object(module, "do_obtain_token", return_value="fresh-token"), \
                  mock.patch.object(sys.stdin, "isatty", return_value=True), \
-                 mock.patch("builtins.input", return_value="123456"):
+                 mock.patch.object(module, "ask_code", return_value="123456"):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
                     result = with_reauth(flaky_action, config, state, debug=False)
@@ -3548,7 +3648,7 @@ class TestRegressions(unittest.TestCase):
             self.assertEqual(group_docs(docs)[0]["name"], "fresh.pdf")
 
     # -- under cron, re-auth burned a real verification code and then died
-    #    on EOFError from input().
+    #    on EOFError at the question.
     def test_reauth_refuses_when_stdin_is_not_a_terminal(self) -> None:
         module = sys.modules[__name__]
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -4499,6 +4599,182 @@ class TestRegressions(unittest.TestCase):
 _ExcInfo = Tuple[Optional[type], Optional[BaseException], Optional[TracebackType]]
 
 
+class _TypedTerminal:
+    """A pseudo-terminal as sys.stdin and sys.stderr, and a person at it:
+    SCRIPT's pairs in order, each (what the screen must show, what is typed
+    then). SCREEN is all that was shown; UNTYPED the pairs never reached."""
+
+    def __init__(self, script: Sequence[Tuple[str, str]]) -> None:
+        self.untyped = list(script)
+        self.screen = ""
+
+    def __enter__(self) -> "_TypedTerminal":
+        self._master, slave = os.openpty()
+        self._stdin = os.fdopen(slave, "r", encoding="utf-8")
+        self._stderr = os.fdopen(os.dup(slave), "w", encoding="utf-8")
+        self._patches = [mock.patch.object(sys, "stdin", self._stdin),
+                         mock.patch.object(sys, "stderr", self._stderr)]
+        for p in self._patches:
+            p.start()
+        self._over = threading.Event()
+        self._person = threading.Thread(target=self._type, daemon=True)
+        self._person.start()
+        return self
+
+    def _type(self) -> None:
+        seen = 0        # the screen up to here answered already
+        while True:
+            if not select.select([self._master], [], [], 0.05)[0]:
+                if self._over.is_set():
+                    return
+                continue
+            try:
+                self.screen += os.read(self._master, 65536).decode("utf-8", "replace")
+            except OSError:
+                return
+            while self.untyped and self.untyped[0][0] in self.screen[seen:]:
+                shown, typed = self.untyped.pop(0)
+                seen = self.screen.index(shown, seen) + len(shown)
+                os.write(self._master, typed.encode())
+
+    def __exit__(self, *_exc: object) -> None:
+        for p in self._patches:
+            p.stop()
+        self._stderr.flush()
+        self._over.set()
+        self._person.join(5)
+        self._stderr.close()
+        self._stdin.close()
+        os.close(self._master)
+
+
+class TestCodeQuestion(unittest.TestCase):
+    """The question for the emailed code, typed at a real pseudo-terminal."""
+
+    ASKED = "then enter it ([w]rite, [b]ack): "
+    EDITOR = "your note"
+    SAVE = "\x13"       # Ctrl-S
+
+    def ask(self, script: Sequence[Tuple[str, str]], note_command: str = "") -> Tuple[Any, _TypedTerminal, mock.Mock, str]:
+        """with_reauth's first call rejected, SCRIPT typed: (the result or
+        the exit code, the terminal, do_obtain_token, the state directory)."""
+        module = sys.modules[__name__]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = load_config(os.path.join(tmp.name, "my-boox.conf"))
+        config["default"]["email"] = "user@example.com"
+        config["default"]["note_command"] = note_command
+        state = os.path.join(tmp.name, "me", "my-boox")
+
+        def action(token: Optional[str]) -> str:
+            if token != "fresh-token":
+                raise BooxAuthError("token rejected")
+            return "done"
+
+        obtain = mock.Mock(return_value="fresh-token")
+        result: Any
+        with mock.patch.object(module, "do_request_code"), \
+             mock.patch.object(module, "do_obtain_token", obtain), \
+             _TypedTerminal(script) as terminal:
+            try:
+                result = with_reauth(action, config, state)
+            except SystemExit as e:
+                result = e.code
+        self.assertEqual(terminal.untyped, [], terminal.screen)
+        return result, terminal, obtain, state
+
+    def test_the_code_typed_is_the_answer(self) -> None:
+        result, _terminal, obtain, _state = self.ask([(self.ASKED, "123456\r")])
+        self.assertEqual(result, "done")
+        self.assertEqual(obtain.call_args.args[2], "123456")
+
+    def test_w_writes_a_note_and_asks_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            given = os.path.join(tmpdir, "given")
+            result, terminal, obtain, state = self.ask(
+                [(self.ASKED, "w\r"), (self.EDITOR, "no mail came" + self.SAVE),
+                 (self.ASKED, "123456\r")],
+                note_command=f"printf '%s|' >{shlex.quote(given)}")
+            with open(given, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "my-boox, the question for the 6-digit code: no mail came|")
+        self.assertEqual(result, "done")
+        self.assertEqual(obtain.call_args.args[2], "123456")    # never the w
+        self.assertIn("note: my-boox, the question for the 6-digit code: no mail came", terminal.screen)
+        self.assertIn("given to note_command [0]", terminal.screen)
+        # Before the first authentication the editor is the first to need them.
+        for folder in (state, notes_dir(state)):
+            self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700, folder)
+
+    def test_b_writes_a_note_and_leaves_without_a_code(self) -> None:
+        result, terminal, obtain, _state = self.ask(
+            [(self.ASKED, "b\r"), (self.EDITOR, "wrong address" + self.SAVE)],
+            note_command="echo no such project >&2; false")
+        self.assertEqual(result, 205)
+        obtain.assert_not_called()
+        self.assertIn("note: my-boox, the question for the 6-digit code: wrong address", terminal.screen)
+        self.assertIn("note_command failed [1]", terminal.screen)
+
+    def test_b_with_nothing_written_asks_again(self) -> None:
+        result, terminal, obtain, _state = self.ask(
+            [(self.ASKED, "b\r"), (self.EDITOR, self.SAVE),
+             (self.ASKED, "w\r"), (self.EDITOR, "never mind\x03"),
+             (self.ASKED, "123456\r")])
+        self.assertEqual(result, "done")
+        self.assertEqual(obtain.call_args.args[2], "123456")
+        self.assertNotIn("note: my-boox,", terminal.screen)
+
+    def test_escape_and_an_empty_line_leave_without_a_code(self) -> None:
+        for typed in ("\x1b", "\r"):
+            with self.subTest(typed=typed):
+                result, terminal, obtain, _state = self.ask([(self.ASKED, typed)])
+                self.assertEqual(result, 205)
+                obtain.assert_not_called()
+                self.assertIn("no code entered", terminal.screen)
+
+    def test_no_code_is_requested_when_my_term_is_missing(self) -> None:
+        module = sys.modules[__name__]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = load_config(os.path.join(tmpdir, "my-boox.conf"))
+            config["default"]["email"] = "user@example.com"
+            stderr = io.StringIO()
+            with mock.patch.object(module, "do_request_code") as request_code, \
+                 mock.patch.object(module, "my_term_places", return_value=[os.path.join(tmpdir, MY_TERM)]), \
+                 mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                 contextlib.redirect_stderr(stderr), \
+                 self.assertRaises(SystemExit) as ctx:
+                with_reauth(mock.Mock(side_effect=BooxAuthError("token rejected")), config, tmpdir)
+        self.assertEqual(ctx.exception.code, 203)
+        self.assertIn(f"{MY_TERM} is missing", stderr.getvalue())
+        request_code.assert_not_called()
+
+    def test_my_term_is_found_beside_the_script_or_in_the_copys_lib(self) -> None:
+        self.assertEqual(my_term_places("/opt/x/bin/my-boox"),
+                         ["/opt/x/bin/my_term.py", "/opt/x/lib/my-boox/my_term.py"])
+
+
+class TestSource(unittest.TestCase):
+    """Tests that read the source only: titled `the suite: ...`, they run
+    before every commit."""
+
+    def test_nothing_waits_for_the_person_but_my_term(self) -> None:
+        """No key or line is read here directly: every question goes through
+        my_term, so each can offer w and b."""
+        import ast
+        with open(os.path.realpath(__file__), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        own: List[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "input":
+                own.append(f"line {node.lineno}: input()")
+            elif (isinstance(node, ast.Attribute) and ast.unparse(node.value) == "sys.stdin"
+                  and node.attr not in ("isatty", "fileno")):
+                own.append(f"line {node.lineno}: sys.stdin.{node.attr}")
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+                own += [f"line {node.lineno}: {n}" for n in names if n in ("getpass", "termios", "tty", "curses")]
+        self.assertEqual(own, [])
+
+
 class _TapResult(unittest.TextTestResult):
     """Prints `ok K - name` / `not ok K - name` on stdout as each test ends,
     numbered in suite order, after the plan `1..N` that _run_tests prints
@@ -4554,6 +4830,8 @@ class _TapResult(unittest.TextTestResult):
 
 def _test_title(test: unittest.TestCase) -> str:
     """The name a test has in the TAP lines, --list and --titles."""
+    if isinstance(test, TestSource):
+        return "the suite: " + test.id().rsplit(".", 1)[-1]
     return ".".join(test.id().split(".")[-2:])
 
 
@@ -4595,9 +4873,9 @@ def run_titled_tests(titles_file: str) -> int:
 def _test_groups() -> Optional[Dict[str, List[type]]]:
     """The test classes by --run-tests GROUP; None, said, when one is in none."""
     groups: Dict[str, List[type]] = {
-        "smoke": [TestCliBehavior],
+        "smoke": [TestCliBehavior, TestSource],
         "core": [TestConfigHandling, TestCacheAndGrouping],
-        "commands": [TestCommandHandlers, TestInstall],
+        "commands": [TestCommandHandlers, TestInstall, TestCodeQuestion],
         "regressions": [TestRegressions],
     }
     groups["all"] = [case for cases in groups.values() for case in cases]
@@ -4736,6 +5014,10 @@ missing, expired, or rejected by the server, my-boox requests a fresh
 6-digit verification code by email, prompts you for it, exchanges it for a
 new token, saves it in the state directory (see CONFIG), and retries the
 command once -- no separate login step to run by hand.
+Instead of the code, w and Enter opens an editor for a note (Ctrl-S saves
+it), then asks again; b and Enter does the same and leaves with no code
+entered (exit 205). A note is printed, and given to note_command (see
+CONFIG).
 
 OPTIONS
   -f, --force        'send' only: upload even when the copy already on the
@@ -4799,7 +5081,7 @@ CONFIG
       api_pacing_seconds = 1.5
       api_retry_attempts = 5
       api_retry_delays_seconds = 3, 5, 10
-api_retry_delays_repeat_seconds = 3, 10
+      api_retry_delays_repeat_seconds = 3, 10
       on_duplicate_name = replace
 
   email  -- the address tied to your Onyx account. Required: this is who
@@ -4866,6 +5148,9 @@ api_retry_delays_repeat_seconds = 3, 10
   run_as_user              -- target user for '--install' rule ownership and
             venv lookup when running as root. Empty (default): uses MY_USER
             from {SITE_CONF}, else SUDO_USER.
+  note_command             -- shell command given each note written with w
+            or b at the question for the code, as its last argument. Empty
+            (default): the note is only printed.
 
   my-boox only reads the config, so it may sit where you cannot write
   (a site's offer directory). What my-boox writes is its STATE, in
@@ -4874,6 +5159,7 @@ api_retry_delays_repeat_seconds = 3, 10
                   authenticate. A full credential: anything that can read
                   it can send to and delete from the device.
       cache.json  the local /neocloud/ mirror (see LOCAL CACHE below).
+      notes/      images pasted into a note; the note names their paths.
   <user> is the account my-boox runs as; DATA_BASE_DIR comes from
   {SITE_CONF}, default /var/db.
 
@@ -4933,8 +5219,9 @@ EXIT CODES
   201  wrong usage / missing arg / unknown command or option / refused to overwrite
   202  send: every failure was a file that does not exist locally (if
        anything else failed too, 204 wins)
-  203  a dependency (requests, oss2) is missing -- the managed venv is
-       absent or half-built; remove ~/.python.venv/my-boox and re-run
+  203  a dependency is missing: requests or oss2 -- the managed venv is
+       absent or half-built; remove ~/.python.venv/my-boox and re-run --
+       or my_term.py, when the emailed code has to be asked for
   204  action failed even after re-auth retry, or a file failed to upload
   205  re-auth step itself failed (no email configured, no code entered,
        stdin is not a terminal so no code could be prompted for, or the

@@ -3,10 +3,11 @@
 Send, list, and delete files on an Onyx BOOX e-ink device via BOOXDrop —
 from the command line.
 
-A single self-contained Python script. No manual dependency installation:
-on first run it creates its own virtualenv (under `~/.python.venv/my-boox`)
-and installs everything it needs into it, then re-execs itself under that
-interpreter.
+A single Python script, plus `my_term.py` of
+[my-term](https://github.com/Tormen/my-term), which asks its one question at
+the terminal. No manual dependency installation: on first run it creates its
+own virtualenv (under `~/.python.venv/my-boox`) and installs everything it
+needs into it, then re-execs itself under that interpreter.
 
 ## v3.0 — breaking change, no backwards compatibility
 
@@ -188,14 +189,19 @@ in an iframe. No cloud, no `/neocloud/`, nothing `my-boox` shares with it.
 
 ## Install
 
-Just download the script and make it executable — there's nothing else to
-install ahead of time:
+Clone my-term and my-boox into one folder — `my_term.py` here is a link to
+`../my-term/my_term.py` — and link `my-boox` into a folder on `PATH`; it
+finds `my_term.py` through the link:
 
 ```sh
-curl -O https://raw.githubusercontent.com/<you>/my-boox/main/my-boox
-chmod +x my-boox
-mv my-boox /usr/local/bin/   # or wherever you keep your my-* scripts
+git clone https://github.com/Tormen/my-term
+git clone https://github.com/Tormen/my-boox
+ln -s "$PWD/my-boox/my-boox" /usr/local/bin/
 ```
+
+A copy works too, with `my_term.py` beside it or in `../lib/my-boox/`.
+Without it everything runs until the emailed code has to be asked for: that
+exits `203`, before a code is requested.
 
 The first run sets up `~/.python.venv/my-boox` automatically (installs
 `requests` and `oss2` into it) and re-execs itself under it. Every run
@@ -279,6 +285,7 @@ force_send = false
 send_skip_optional_calls = false
 firewall_cli = my-little-snitch
 run_as_user =
+note_command =
 ```
 
 Fill in `email` with the address tied to your Onyx account. `cloud` is your
@@ -372,6 +379,10 @@ site's offer directory, say; what it writes is its [state](#state).
 - `run_as_user` — target user for `--install` rule ownership (`--owner`)
   and venv lookup when running as root. When empty (default), `--install`
   uses `MY_USER` from `/LINKS/default/site.conf`, else `SUDO_USER`.
+- `note_command` — shell command given each note written at the
+  [question for the code](#the-question-for-the-code), as its last argument,
+  e.g. `note_command = my-notes add`. Empty (default): the note is only
+  printed.
 
 ### Config file search order
 
@@ -428,6 +439,7 @@ being the account it runs as (directory `0700`, files `0600`):
 | --- | --- |
 | `token` | the account token, written the first time you go through the re-auth prompt and on every refresh. A full credential: anything that can read it can send to and delete from your device. |
 | `cache.json` | the [local cache](#local-cache) |
+| `notes/` | images pasted into a note; the note names their paths |
 
 ## Local cache
 
@@ -488,6 +500,24 @@ as one that never was — `del` won't overclaim which.
 Add `-D`/`--debug` to any command to see the raw JSON of every API call on
 stderr.
 
+### The question for the code
+
+When the token is missing or rejected, `my-boox` mails a code and asks:
+
+```
+Check user@example.com for the 6-digit code, then enter it ([w]rite, [b]ack):
+```
+
+| typed, then Enter | does |
+| --- | --- |
+| the code | goes on with the command |
+| `w` | opens an editor for a note (Ctrl-S saves it), then asks again |
+| `b` | the same, then leaves with no code entered (exit `205`); with nothing written it asks again |
+| nothing, or Esc alone | leaves with no code entered (exit `205`) |
+
+A note is printed, and given to `note_command` when one is
+[configured](#configure).
+
 ## Version
 
 ```sh
@@ -536,7 +566,7 @@ strict's default and reports zero.
 | --- | --- |
 | 201 | wrong usage / missing arg / unknown command / refused to overwrite an existing file |
 | 202 | `send`: every failure was a locally missing file (if anything else failed too, 204 wins) |
-| 203 | a dependency (`requests`, `oss2`) is missing — the managed venv is absent or half-built |
+| 203 | a dependency is missing: `requests` or `oss2` (the managed venv is absent or half-built), or `my_term.py` when the emailed code has to be asked for |
 | 204 | action failed even after re-auth retry, or a file failed to upload |
 | 205 | re-auth step itself failed (no email configured, no code entered, stdin not a terminal, or the request-code/obtain-token call failed) |
 | 206 | no config file found, or the `--config PATH` given does not exist |
