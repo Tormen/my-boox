@@ -383,8 +383,8 @@ def _config_bool(config: configparser.ConfigParser, key: str, default: bool) -> 
 # (`my-rollout release`) sets it, and stamps SCRIPT_COMMIT beside it with the
 # commit the release builds on, so a copy without its .git can still say what
 # it is.
-VERSION = "v3.2"
-SCRIPT_COMMIT = "e101c6f"
+VERSION = "v3.3"
+SCRIPT_COMMIT = "5f043cd"
 
 
 def _script_build_id() -> str:
