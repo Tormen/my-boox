@@ -2569,6 +2569,36 @@ class TestCliBehavior(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("my-boox.conf", stdout.getvalue())
 
+    def run_tests_verb(self, *args: str) -> Tuple[int, List[str], str]:
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--run-tests", *args],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout.splitlines(), r.stderr
+
+    def test_run_tests_by_their_listed_titles(self) -> None:
+        rc, listed, _err = self.run_tests_verb("--list")
+        self.assertEqual(rc, 0)
+        rows = [line.split("\t") for line in listed]
+        self.assertIn(["TestCliBehavior.test_config_path_output_is_stable",
+                       "test_config_path_output_is_stable"], rows)
+        self.assertEqual(len({title for title, _function in rows}), len(rows))
+        first, second = ("TestCliBehavior.test_help_and_create_config_output",
+                         "TestCliBehavior.test_config_path_output_is_stable")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "titles")
+            for titles, want_rc, want in (
+                    ([first, second, first], 0,
+                     ["1..2", f"ok 1 - {first}", f"ok 2 - {second}", " >>> self-test: 2 passed, 0 failed"]),
+                    ([], 0, ["1..0", " >>> self-test: 0 passed, 0 failed"]),
+                    # A test that is gone must never read as one that passed.
+                    ([first, "TestGone.test_gone"], 1,
+                     ["1..1", f"ok 1 - {first}", " >>> self-test: 1 passed, 0 failed"])):
+                with self.subTest(titles=titles):
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.writelines(title + "\n" for title in titles)
+                    rc, out, err = self.run_tests_verb("--titles", path)
+                    self.assertEqual((rc, out), (want_rc, want), err)
+        self.assertIn("no such test: TestGone.test_gone", err)
+
 
 class TestCommandHandlers(unittest.TestCase):
     def test_with_reauth_retries_after_auth_failure(self) -> None:
@@ -4471,7 +4501,7 @@ _ExcInfo = Tuple[Optional[type], Optional[BaseException], Optional[TracebackType
 
 class _TapResult(unittest.TextTestResult):
     """Prints `ok K - name` / `not ok K - name` on stdout as each test ends,
-    numbered in suite order, after the plan `1..N` that run_self_tests prints
+    numbered in suite order, after the plan `1..N` that _run_tests prints
     first. A caller reading the merged stdout+stderr live (my-rollout's
     progress bar) counts these lines; unittest's own report (tracebacks,
     `Ran N tests`, OK/FAILED) still goes to stderr as before."""
@@ -4479,6 +4509,7 @@ class _TapResult(unittest.TextTestResult):
     def __init__(self, stream: Any, descriptions: bool, verbosity: int) -> None:
         super().__init__(stream, descriptions, verbosity)
         self._tap_n = 0
+        self.not_ok = 0
         self._tap_failed = False
         self._tap_skip: Optional[str] = None
 
@@ -4512,10 +4543,8 @@ class _TapResult(unittest.TextTestResult):
     def stopTest(self, test: unittest.TestCase) -> None:
         super().stopTest(test)
         self._tap_n += 1
-        name = test.id()
-        if name.startswith("__main__."):
-            name = name[len("__main__."):]
-        line = f"{'not ok' if self._tap_failed else 'ok'} {self._tap_n} - {name}"
+        self.not_ok += self._tap_failed
+        line = f"{'not ok' if self._tap_failed else 'ok'} {self._tap_n} - {_test_title(test)}"
         if self._tap_skip is not None:
             line += f" # SKIP {self._tap_skip}"
         sys.stderr.flush()
@@ -4523,7 +4552,48 @@ class _TapResult(unittest.TextTestResult):
         sys.stdout.flush()
 
 
-def run_self_tests(selected_group: Optional[str] = None) -> int:
+def _test_title(test: unittest.TestCase) -> str:
+    """The name a test has in the TAP lines, --list and --titles."""
+    return ".".join(test.id().split(".")[-2:])
+
+
+def _tests_of(cases: Sequence[type]) -> List[unittest.TestCase]:
+    return [case(name) for case in cases
+            for name in unittest.defaultTestLoader.getTestCaseNames(case)]
+
+
+def list_self_tests() -> int:
+    """`<title> TAB <its function>` per test, in the order they run."""
+    groups = _test_groups()
+    if groups is None:
+        return 1
+    for test in _tests_of(groups["all"]):
+        print(f"{_test_title(test)}\t{test.id().rsplit('.', 1)[-1]}")
+    return 0
+
+
+def run_titled_tests(titles_file: str) -> int:
+    """The tests whose titles TITLES_FILE lists, one per line, in its order,
+    each once. A title no test has fails the run."""
+    groups = _test_groups()
+    if groups is None:
+        return 1
+    try:
+        with open(titles_file, encoding="utf-8") as f:
+            titles = list(dict.fromkeys(line for line in f.read().splitlines() if line))
+    except OSError as e:
+        sys.stderr.write(f"my-boox: cannot read the titles: {e}\n")
+        return 201
+    by_title = {_test_title(t): t for t in _tests_of(groups["all"])}
+    unknown = [title for title in titles if title not in by_title]
+    rc = _run_tests([by_title[title] for title in titles if title in by_title])
+    for title in unknown:
+        sys.stderr.write(f"my-boox: no such test: {title}\n")
+    return 1 if unknown else rc
+
+
+def _test_groups() -> Optional[Dict[str, List[type]]]:
+    """The test classes by --run-tests GROUP; None, said, when one is in none."""
     groups: Dict[str, List[type]] = {
         "smoke": [TestCliBehavior],
         "core": [TestConfigHandling, TestCacheAndGrouping],
@@ -4540,19 +4610,25 @@ def run_self_tests(selected_group: Optional[str] = None) -> int:
                      and obj.__module__ == __name__ and obj not in grouped)
     if orphans:
         sys.stderr.write(f"my-boox: test class(es) in no --run-tests group: {', '.join(orphans)}\n")
-        return 1
+        return None
+    return groups
 
+
+def run_self_tests(selected_group: Optional[str] = None) -> int:
+    groups = _test_groups()
+    if groups is None:
+        return 1
     group = (selected_group or "all").strip().lower()
     if group not in groups:
         sys.stderr.write(
             f"my-boox: unknown test group '{selected_group}' (expected one of: {', '.join(sorted(groups))})\n"
         )
         return 201
+    return _run_tests(_tests_of(groups[group]))
 
-    suite = unittest.TestSuite()
-    for case in groups[group]:
-        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
 
+def _run_tests(tests: Sequence[unittest.TestCase]) -> int:
+    suite = unittest.TestSuite(tests)
     # The plan comes first, before any other output, so a reader knows N
     # before the first `ok` line arrives.
     sys.stdout.write(f"1..{suite.countTestCases()}\n")
@@ -4565,6 +4641,8 @@ def run_self_tests(selected_group: Optional[str] = None) -> int:
          mock.patch.object(sys.modules[__name__], "SITE_CONF",
                            os.path.join(tmpdir, "site.conf")):
         result = unittest.TextTestRunner(verbosity=0, resultclass=_TapResult).run(suite)
+    assert isinstance(result, _TapResult)
+    print(f" >>> self-test: {result.testsRun - result.not_ok} passed, {result.not_ok} failed")
     return 0 if result.wasSuccessful() else 1
 
 
@@ -4580,7 +4658,7 @@ def print_usage(to: Any = sys.stderr) -> None:
         "       my-boox [-D|--debug] [--config PATH] --install\n"
         "       my-boox [--config [PATH]]\n"
         "       my-boox [--create-config [PATH]]\n"
-        "       my-boox [--run-tests [GROUP]]\n"
+        "       my-boox [--run-tests [GROUP | --list | --titles FILE]]\n"
         "       my-boox [--help]\n"
         "       my-boox [--version]\n"
     )
@@ -4601,7 +4679,7 @@ USAGE
   my-boox [-D|--debug] [--config PATH] --install
   my-boox [--config [PATH]]
   my-boox [--create-config [PATH]]
-  my-boox [--run-tests [GROUP]]
+  my-boox [--run-tests [GROUP | --list | --titles FILE]]
   my-boox [--help]
   my-boox [--version]
 
@@ -4703,6 +4781,12 @@ OPTIONS
                     Run the built-in self-tests. GROUP can be one of:
                     smoke, core, commands, regressions, or all
                     (default: all).
+  --run-tests --list
+                    Print each test's title and its function, separated by
+                    a tab, and run none.
+  --run-tests --titles FILE
+                    Run the tests whose titles FILE lists, one per line. A
+                    title no test has fails the run.
   -h, --help         Show this help and exit.
   -V, --version      Show the version, its release commit and build id, then exit.
 
@@ -4874,6 +4958,8 @@ def main(argv: Sequence[str]) -> int:
     install_bad_arg: Optional[str] = None
     run_tests = False
     test_group = None
+    test_list = False
+    test_titles: Optional[str] = None
     cached = False
     force = False
     rest = []
@@ -4910,7 +4996,16 @@ def main(argv: Sequence[str]) -> int:
             install_bad_arg = a.split("=", 1)[1]
         elif a == "--run-tests":
             run_tests = True
-            if i + 1 < len(argv) and argv[i + 1] not in KNOWN_CMDS and not argv[i + 1].startswith("-"):
+            if argv[i + 1:i + 2] == ["--list"]:
+                test_list = True
+                i += 1
+            elif argv[i + 1:i + 2] == ["--titles"]:
+                if i + 2 >= len(argv):
+                    sys.stderr.write("my-boox: --run-tests --titles needs a FILE\n")
+                    return 201
+                test_titles = argv[i + 2]
+                i += 2
+            elif i + 1 < len(argv) and argv[i + 1] not in KNOWN_CMDS and not argv[i + 1].startswith("-"):
                 test_group = argv[i + 1]
                 i += 1
         elif a.startswith("--run-tests="):
@@ -4927,6 +5022,10 @@ def main(argv: Sequence[str]) -> int:
         i += 1
 
     if run_tests:
+        if test_list:
+            return list_self_tests()
+        if test_titles is not None:
+            return run_titled_tests(test_titles)
         return run_self_tests(test_group)
 
     if create_config_flag:

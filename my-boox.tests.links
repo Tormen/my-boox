@@ -1,0 +1,11 @@
+# my-rollout's commit gate: a test tied to a definition it depends on without naming it
+# <definition> TAB <test title> TAB <the case> -- my-rollout's README, "The commit gate"
+launcher	TestCliBehavior.test_run_tests_by_their_listed_titles	starts my-boox as a program: top-level lines outside every definition run first
+main	TestCliBehavior.test_run_tests_by_their_listed_titles	dispatch: --run-tests --list and --titles
+list_self_tests	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --list
+run_titled_tests	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --titles
+_test_title	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --list
+_test_groups	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --list
+_tests_of	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --list
+_run_tests	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --titles
+_TapResult	TestCliBehavior.test_run_tests_by_their_listed_titles	reached through --run-tests --titles
