@@ -1618,7 +1618,7 @@ def ask_code(email: str, note_command: str, state: str) -> str:
     import my_term
     while True:
         text, how = my_term.line(
-            f"Check {email} for the 6-digit code, then enter it ([w]rite, [b]ack): ",
+            f"Enter the 6-digit code sent to {email} ([w]rite, send [b]ack): ",
             stdin=sys.stdin, stdout=sys.stderr)
         answer = text.strip()
         if how != "enter":
@@ -4651,7 +4651,7 @@ class _TypedTerminal:
 class TestCodeQuestion(unittest.TestCase):
     """The question for the emailed code, typed at a real pseudo-terminal."""
 
-    ASKED = "then enter it ([w]rite, [b]ack): "
+    ASKED = "[b]ack): "
     EDITOR = "your note"
     SAVE = "\x13"       # Ctrl-S
 
@@ -4711,6 +4711,7 @@ class TestCodeQuestion(unittest.TestCase):
             note_command="echo no such project >&2; false")
         self.assertEqual(result, 205)
         obtain.assert_not_called()
+        self.assertIn("([w]rite, send [b]ack): ", terminal.screen)
         self.assertIn("note: my-boox, the question for the 6-digit code: wrong address", terminal.screen)
         self.assertIn("note_command failed [1]", terminal.screen)
 

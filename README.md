@@ -505,7 +505,7 @@ stderr.
 When the token is missing or rejected, `my-boox` mails a code and asks:
 
 ```
-Check user@example.com for the 6-digit code, then enter it ([w]rite, [b]ack):
+Enter the 6-digit code sent to user@example.com ([w]rite, send [b]ack):
 ```
 
 | typed, then Enter | does |
